@@ -104,13 +104,61 @@ CATEGORY_RULES = (
     ),
 )
 DEFAULT_CATEGORY = "НОВОСТЬ"
-FIRE_STOPS = (
-    (150, 20, 0),
-    (255, 78, 0),
-    (255, 152, 16),
-    (255, 216, 72),
-    (255, 248, 208),
-)
+TEXT_EFFECTS = ("fire", "neon", "ice", "gold")
+EFFECT_STYLES = {
+    "fire": {
+        "stops": (
+            (150, 20, 0),
+            (255, 78, 0),
+            (255, 152, 16),
+            (255, 216, 72),
+            (255, 248, 208),
+        ),
+        "glow": (116, 16, 0),
+        "stroke": (255, 92, 0),
+        "outline": (255, 96, 0),
+        "pill_outline": (150, 42, 8),
+    },
+    "neon": {
+        "stops": (
+            (0, 120, 165),
+            (0, 225, 255),
+            (110, 248, 255),
+            (225, 255, 255),
+            (255, 255, 255),
+        ),
+        "glow": (0, 52, 120),
+        "stroke": (0, 225, 255),
+        "outline": (40, 240, 255),
+        "pill_outline": (255, 64, 200),
+    },
+    "ice": {
+        "stops": (
+            (25, 100, 165),
+            (80, 175, 235),
+            (165, 225, 252),
+            (225, 248, 255),
+            (255, 255, 255),
+        ),
+        "glow": (12, 56, 105),
+        "stroke": (120, 205, 255),
+        "outline": (165, 228, 255),
+        "pill_outline": (64, 132, 196),
+    },
+    "gold": {
+        "stops": (
+            (115, 62, 0),
+            (205, 135, 18),
+            (255, 210, 65),
+            (255, 244, 175),
+            (255, 255, 240),
+        ),
+        "glow": (80, 42, 0),
+        "stroke": (255, 188, 40),
+        "outline": (255, 206, 72),
+        "pill_outline": (150, 98, 18),
+    },
+}
 
 
 def _font(
@@ -276,41 +324,60 @@ def _category_label(category: str | None, title: str, text: str = "") -> str:
     return detect_category(title, text)
 
 
-def _fire_color(position: float) -> tuple[int, int, int]:
-    position = max(0.0, min(1.0, position)) * (len(FIRE_STOPS) - 1)
-    index = min(int(position), len(FIRE_STOPS) - 2)
-    return _mix(FIRE_STOPS[index], FIRE_STOPS[index + 1], position - index)
+def _effect_color(stops: tuple[tuple[int, int, int], ...], position: float) -> tuple[int, int, int]:
+    position = max(0.0, min(1.0, position)) * (len(stops) - 1)
+    index = min(int(position), len(stops) - 2)
+    return _mix(stops[index], stops[index + 1], position - index)
 
 
-def _draw_fire_text(
+def _draw_effect_text(
     draw: ImageDraw.ImageDraw,
     text: str,
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
     left_x: float,
     baseline_y: float,
     phase: float,
+    effect: str,
 ) -> None:
-    """Draws letters with flickering flame colors and a hot ember outline."""
+    """Draws letters with a looping animated effect: fire, neon, ice or gold."""
+    style = EFFECT_STYLES.get(effect, EFFECT_STYLES["fire"])
+    stops = style["stops"]
+    glow_color = style["glow"]
+    stroke_color = style["stroke"]
     size = max(14, getattr(font, "size", 22))
     widths = [draw.textlength(character, font=font) for character in text]
     denominator = max(1, len(text) - 1)
     x = left_x
     for index, (character, width) in enumerate(zip(text, widths)):
         if character != " ":
-            flicker = math.sin(phase * math.tau * 2 + index * 0.9)
-            offset_y = size * 0.055 * flicker
-            position = index / denominator + 0.16 * math.sin(
-                phase * math.tau - index * 0.6
-            )
-            color = _fire_color(0.22 + 0.66 * max(0.0, min(1.0, position)))
+            fraction = index / denominator
+            offset_y = 0.0
+            if effect == "neon":
+                offset_y = size * 0.025 * math.sin(phase * math.tau * 2 + index * 0.8)
+                pulse = 0.5 + 0.5 * math.sin(phase * math.tau - index * 0.55)
+                position = 0.34 + 0.46 * fraction + 0.12 * pulse
+            elif effect == "ice":
+                offset_y = size * 0.045 * math.sin(phase * math.tau + index * 0.42)
+                shimmer = 0.5 + 0.5 * math.sin(phase * math.tau - index * 0.35)
+                position = 0.20 + 0.62 * fraction + 0.16 * shimmer
+            elif effect == "gold":
+                offset_y = size * 0.02 * math.sin(phase * math.tau * 2 + index * 0.5)
+                sweep = 0.5 + 0.5 * math.sin(phase * math.tau - index * 0.5)
+                position = 0.18 + 0.64 * fraction + 0.28 * sweep
+            else:
+                offset_y = size * 0.055 * math.sin(phase * math.tau * 2 + index * 0.9)
+                position = 0.22 + 0.66 * fraction + 0.16 * math.sin(
+                    phase * math.tau - index * 0.6
+                )
+            color = _effect_color(stops, position)
             draw.text(
                 (x, baseline_y + offset_y),
                 character,
                 font=font,
-                fill=(116, 16, 0),
+                fill=glow_color,
                 anchor="ls",
                 stroke_width=max(3, size // 5),
-                stroke_fill=(116, 16, 0),
+                stroke_fill=glow_color,
             )
             draw.text(
                 (x, baseline_y + offset_y),
@@ -319,7 +386,7 @@ def _draw_fire_text(
                 fill=color,
                 anchor="ls",
                 stroke_width=max(2, size // 9),
-                stroke_fill=(255, 92, 0),
+                stroke_fill=stroke_color,
             )
             draw.text(
                 (x, baseline_y + offset_y),
@@ -375,6 +442,226 @@ def _draw_flame_icon(
         ],
         fill=(255, 248, 200),
     )
+
+
+def _draw_bolt_icon(
+    draw: ImageDraw.ImageDraw,
+    center_x: float,
+    bottom_y: float,
+    size: float,
+    phase: float,
+) -> None:
+    flicker = 0.5 + 0.5 * math.sin(phase * math.tau * 2)
+    fill = _mix((0, 220, 255), (255, 255, 255), 0.32 + 0.34 * flicker)
+    top = bottom_y - size * 1.02
+    points = [
+        (center_x + size * 0.12, top),
+        (center_x - size * 0.30, bottom_y - size * 0.44),
+        (center_x - size * 0.02, bottom_y - size * 0.44),
+        (center_x - size * 0.16, bottom_y),
+        (center_x + size * 0.32, bottom_y - size * 0.60),
+        (center_x + size * 0.04, bottom_y - size * 0.60),
+    ]
+    draw.polygon(
+        points,
+        fill=fill,
+        outline=(255, 80, 220),
+        width=max(1, int(size * 0.07)),
+    )
+
+
+def _draw_snowflake_icon(
+    draw: ImageDraw.ImageDraw,
+    center_x: float,
+    bottom_y: float,
+    size: float,
+    phase: float,
+) -> None:
+    center_y = bottom_y - size * 0.5
+    radius = size * 0.5
+    rotation = phase * math.tau / 6
+    line_width = max(1, int(size * 0.085))
+    for index in range(6):
+        angle = rotation + index * math.tau / 6
+        dx, dy = math.cos(angle), math.sin(angle)
+        draw.line(
+            (center_x, center_y, center_x + dx * radius, center_y + dy * radius),
+            fill=(228, 248, 255),
+            width=line_width,
+        )
+        branch_x = center_x + dx * radius * 0.62
+        branch_y = center_y + dy * radius * 0.62
+        for side in (-1, 1):
+            branch_angle = angle + side * math.pi / 3
+            draw.line(
+                (
+                    branch_x,
+                    branch_y,
+                    branch_x + math.cos(branch_angle) * radius * 0.30,
+                    branch_y + math.sin(branch_angle) * radius * 0.30,
+                ),
+                fill=(136, 214, 255),
+                width=max(1, line_width - 1),
+            )
+    core = size * 0.13
+    draw.ellipse(
+        (center_x - core, center_y - core, center_x + core, center_y + core),
+        fill=(255, 255, 255),
+    )
+
+
+def _draw_star_icon(
+    draw: ImageDraw.ImageDraw,
+    center_x: float,
+    bottom_y: float,
+    size: float,
+    phase: float,
+) -> None:
+    center_y = bottom_y - size * 0.5
+    pulse = 0.5 + 0.5 * math.sin(phase * math.tau * 2)
+    radius = size * (0.48 + 0.09 * pulse)
+    inner = radius * 0.30
+    rotation = -math.pi / 2 + phase * math.tau / 4
+    points = []
+    for index in range(8):
+        angle = rotation + index * math.pi / 4
+        current = radius if index % 2 == 0 else inner
+        points.append((center_x + math.cos(angle) * current, center_y + math.sin(angle) * current))
+    draw.polygon(points, fill=(255, 212, 66), outline=(255, 246, 196))
+    core = radius * 0.34
+    draw.ellipse(
+        (center_x - core, center_y - core, center_x + core, center_y + core),
+        fill=(255, 252, 228),
+    )
+
+
+def _draw_effect_icon(
+    draw: ImageDraw.ImageDraw,
+    effect: str,
+    center_x: float,
+    bottom_y: float,
+    size: float,
+    phase: float,
+) -> None:
+    if effect == "neon":
+        _draw_bolt_icon(draw, center_x, bottom_y, size, phase)
+    elif effect == "ice":
+        _draw_snowflake_icon(draw, center_x, bottom_y, size, phase)
+    elif effect == "gold":
+        _draw_star_icon(draw, center_x, bottom_y, size, phase)
+    else:
+        _draw_flame_icon(draw, center_x, bottom_y, size, phase)
+
+
+def _draw_effect_particles(
+    draw: ImageDraw.ImageDraw,
+    effect: str,
+    phase: float,
+    width: int,
+    height: int,
+    content_width: float,
+    badge_top: float,
+    badge_bottom: float,
+    background: tuple[int, int, int],
+) -> None:
+    center_x = width / 2
+    badge_middle = (badge_top + badge_bottom) / 2
+    if effect == "neon":
+        for index in range(6):
+            travel = (phase * 2 + index * 0.37) % 1.0
+            side = -1 if index % 2 else 1
+            ember_x = center_x + side * (
+                content_width / 2
+                + width * 0.035 * (0.6 + 0.4 * math.sin(index * 2.1 + phase * math.tau))
+            )
+            ember_y = badge_middle + math.sin(
+                index * 1.7 + phase * math.tau * 2
+            ) * height * 0.018
+            ember_color = _mix(
+                background,
+                (40, 240, 255) if index % 3 else (255, 80, 220),
+                1.0 - travel * 0.65,
+            )
+            radius = 1 + index % 2
+            draw.ellipse(
+                (
+                    ember_x - radius,
+                    ember_y - radius,
+                    ember_x + radius,
+                    ember_y + radius,
+                ),
+                fill=ember_color,
+            )
+    elif effect == "ice":
+        for index in range(7):
+            travel = (phase + index * 0.16) % 1.0
+            ember_x = (
+                center_x
+                + math.sin(index * 1.3 + phase * math.tau) * content_width * 0.52
+                + (index - 3) * width * 0.018
+            )
+            ember_y = badge_middle + (travel * 1.6 - 0.8) * height * 0.05
+            ember_color = _mix(background, (215, 246, 255), 1.0 - travel * 0.45)
+            radius = 1 + index % 2
+            draw.ellipse(
+                (
+                    ember_x - radius,
+                    ember_y - radius,
+                    ember_x + radius,
+                    ember_y + radius,
+                ),
+                fill=ember_color,
+            )
+    elif effect == "gold":
+        for index in range(5):
+            ember_x = (
+                center_x
+                + (index - 2) * content_width * 0.27
+                + math.sin(phase * math.tau + index * 1.9) * width * 0.012
+            )
+            ember_y = badge_top - height * 0.008 + math.sin(
+                index * 2.3 + phase * math.tau
+            ) * height * 0.022
+            pulse = 0.5 + 0.5 * math.sin(phase * math.tau * 2 + index * 1.4)
+            radius = 1.5 + 2.2 * pulse
+            ember_color = _mix(
+                background,
+                _mix((255, 215, 90), (255, 255, 240), pulse),
+                0.55 + 0.4 * pulse,
+            )
+            draw.polygon(
+                [
+                    (ember_x, ember_y - radius),
+                    (ember_x + radius * 0.36, ember_y),
+                    (ember_x, ember_y + radius),
+                    (ember_x - radius * 0.36, ember_y),
+                ],
+                fill=ember_color,
+            )
+    else:
+        for index in range(5):
+            ember_phase = (phase + index * 0.21) % 1.0
+            ember_x = (
+                center_x
+                + (index - 2) * content_width * 0.22
+                + math.sin(phase * math.tau + index * 1.7) * width * 0.012
+            )
+            ember_y = badge_top - ember_phase * height * 0.05
+            ember_color = _mix(
+                background,
+                _effect_color(EFFECT_STYLES["fire"]["stops"], 0.55 + 0.35 * ember_phase),
+                1.0 - ember_phase * 0.75,
+            )
+            radius = 1 + index % 2
+            draw.ellipse(
+                (
+                    ember_x - radius,
+                    ember_y - radius,
+                    ember_x + radius,
+                    ember_y + radius,
+                ),
+                fill=ember_color,
+            )
 
 
 def _draw_animated_title(
@@ -456,6 +743,7 @@ def render_animated_card(
     frame_count: int = 12,
     frame_duration_ms: int = 100,
     category: str | None = None,
+    effect: str | None = None,
 ) -> Path:
     """Render a compact looping title GIF with a deterministic visual variation."""
     destination = Path(destination)
@@ -472,6 +760,13 @@ def render_animated_card(
     accent, secondary, background = PALETTES[palette_index]
     family = FONT_FAMILIES[(seed >> 8) % len(FONT_FAMILIES)]
     motion = MOTION_STYLES[(seed >> 24) % len(MOTION_STYLES)]
+    requested_effect = (effect or "").lower()
+    effect_name = (
+        requested_effect
+        if requested_effect in EFFECT_STYLES
+        else TEXT_EFFECTS[(seed >> 32) % len(TEXT_EFFECTS)]
+    )
+    effect_style = EFFECT_STYLES[effect_name]
     particles = [
         (
             randomizer.randrange(20, max(21, width - 20)),
@@ -571,79 +866,68 @@ def render_animated_card(
             fill=_mix(accent, secondary, 0.5 + 0.5 * math.sin(phase * math.tau)),
         )
 
-        # Animated fire-text post type badge: МОД, КАРТА, ТЕКСТУРЫ, ШЕЙДЕРЫ...
-        fire_font = _font(max(16, width // 27), bold=True, family="Russo One")
-        fire_size = max(14, getattr(fire_font, "size", 20))
-        flame_size = fire_size * 0.95
-        flame_width = flame_size * 0.72
-        flame_gap = max(6, width // 90)
-        category_width = draw.textlength(category_text, font=fire_font)
-        content_width = flame_width + flame_gap + category_width
+        # Animated effect badge: МОД, КАРТА, ТЕКСТУРЫ... in fire / neon / ice / gold.
+        effect_font = _font(max(16, width // 27), bold=True, family="Russo One")
+        effect_size = max(14, getattr(effect_font, "size", 20))
+        icon_size = effect_size * 0.95
+        icon_width = icon_size * 0.72
+        icon_gap = max(6, width // 90)
+        category_width = draw.textlength(category_text, font=effect_font)
+        content_width = icon_width + icon_gap + category_width
         pad_x = max(12, int(width * 0.028))
         pad_y = max(6, int(height * 0.022))
         badge_center_y = int(height * 0.826)
         badge_left = width / 2 - content_width / 2 - pad_x
         badge_right = width / 2 + content_width / 2 + pad_x
-        badge_top = badge_center_y - fire_size / 2 - pad_y
-        badge_bottom = badge_center_y + fire_size / 2 + pad_y
+        badge_top = badge_center_y - effect_size / 2 - pad_y
+        badge_bottom = badge_center_y + effect_size / 2 + pad_y
         if badge_bottom > height - max(10, height // 24):
             badge_bottom = height - max(10, height // 24) - 1
-            badge_top = badge_bottom - fire_size - pad_y * 2
+            badge_top = badge_bottom - effect_size - pad_y * 2
             badge_center_y = (badge_top + badge_bottom) / 2
         draw.rounded_rectangle(
             (badge_left - 2, badge_top - 2, badge_right + 2, badge_bottom + 2),
             radius=max(10, width // 40),
-            outline=(255, 96, 0),
+            outline=effect_style["outline"],
             width=max(1, width // 320),
         )
         draw.rounded_rectangle(
             (badge_left, badge_top, badge_right, badge_bottom),
             radius=max(9, width // 44),
             fill=tuple(int(channel * 0.5) for channel in background),
-            outline=(150, 42, 8),
+            outline=effect_style["pill_outline"],
             width=1,
         )
-        # Rising embers around the fire badge.
-        for ember_index in range(5):
-            ember_phase = (phase + ember_index * 0.21) % 1.0
-            ember_x = (
-                width / 2
-                + (ember_index - 2) * content_width * 0.22
-                + math.sin(phase * math.tau + ember_index * 1.7) * width * 0.012
-            )
-            ember_y = badge_top - ember_phase * height * 0.05
-            ember_color = _mix(
-                background,
-                _fire_color(0.45 + 0.4 * ember_phase),
-                1.0 - ember_phase * 0.75,
-            )
-            ember_radius = 1 + ember_index % 2
-            draw.ellipse(
-                (
-                    ember_x - ember_radius,
-                    ember_y - ember_radius,
-                    ember_x + ember_radius,
-                    ember_y + ember_radius,
-                ),
-                fill=ember_color,
-            )
-        content_left = width / 2 - content_width / 2
-        ascent, descent = fire_font.getmetrics()
-        fire_baseline = badge_center_y + (ascent - descent) / 2
-        _draw_flame_icon(
+        _draw_effect_particles(
             draw,
-            content_left + flame_width / 2,
-            fire_baseline - 1,
-            flame_size,
+            effect_name,
+            phase,
+            width,
+            height,
+            content_width,
+            badge_top,
+            badge_bottom,
+            background,
+        )
+        content_left = width / 2 - content_width / 2
+        ascent, descent = effect_font.getmetrics()
+        effect_baseline = badge_center_y + (ascent - descent) / 2
+        _draw_effect_icon(
+            draw,
+            effect_name,
+            content_left + icon_width / 2,
+            effect_baseline - 1,
+            icon_size,
             phase,
         )
-        _draw_fire_text(
+        _draw_effect_text(
             draw,
             category_text,
-            fire_font,
-            content_left + flame_width + flame_gap,
-            fire_baseline,
+            effect_font,
+            content_left + icon_width + icon_gap,
+            effect_baseline,
             phase,
+            effect_name,
         )
         frames.append(image.convert("P", palette=Image.Palette.ADAPTIVE, colors=96))
 

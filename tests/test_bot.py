@@ -1431,6 +1431,26 @@ def test_animated_card_renders_fire_category_badge(tmp_path):
     assert first.read_bytes() != second.read_bytes()
 
 
+def test_animated_card_renders_four_distinct_text_effects(tmp_path):
+    assert animated_cards.TEXT_EFFECTS == ("fire", "neon", "ice", "gold")
+    outputs = []
+    for effect in animated_cards.TEXT_EFFECTS:
+        path = animated_cards.render_animated_card(
+            "Crystal Tools",
+            tmp_path / f"{effect}.gif",
+            5,
+            1,
+            480,
+            270,
+            8,
+            90,
+            category="МОД",
+            effect=effect,
+        )
+        outputs.append(path.read_bytes())
+    assert len(set(outputs)) == len(animated_cards.TEXT_EFFECTS)
+
+
 def test_animated_card_uses_multiple_bundled_font_families():
     assert len(animated_cards.FONT_FAMILIES) >= 6
     for family in animated_cards.FONT_FAMILIES:
