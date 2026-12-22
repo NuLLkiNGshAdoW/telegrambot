@@ -46,7 +46,7 @@ from google.genai import types
 from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
 
-from animated_cards import render_animated_card
+from animated_cards import detect_category, render_animated_card
 from backup_storage import (
     upload_backup as upload_backup_to_s3,
     verify_backup_restore,
@@ -2281,7 +2281,10 @@ def validate_media_file(path: str | Path, temp_root: str | Path) -> None:
 
 
 async def upload_animated_title_card(
-    title: str, variation: int, theme: int | None = None
+    title: str,
+    variation: int,
+    theme: int | None = None,
+    category: str | None = None,
 ) -> tuple[str, str, int]:
     """Uploads a generated looping title GIF and returns its Telegram file ID."""
     started_at = time.perf_counter()
@@ -2298,6 +2301,7 @@ async def upload_animated_title_card(
                 ANIMATED_CARD_HEIGHT,
                 ANIMATED_CARD_FRAMES,
                 ANIMATED_CARD_FRAME_MS,
+                category=category,
             )
         result = await _telegram_send(
             "send_animation", ADMIN_USER_ID, FSInputFile(gif_path, filename="0x00-title.gif")
@@ -3551,10 +3555,15 @@ async def process_source_message(message, source=None, force: bool = False) -> b
                 and not media_type
             ):
                 try:
+                    card_title = title_from_post(adapted)
+                    card_category = detect_category(
+                        card_title, f"{adapted}\n{source_text}"
+                    )
                     media_type, media_id, temporary_message_id = await upload_animated_title_card(
-                        title_from_post(adapted),
+                        card_title,
                         source["id"] * 1_000_003 + message.id,
                         int(source["animated_theme"]),
+                        category=card_category,
                     )
                     generated_card = True
                     if temporary_message_id:
@@ -3979,10 +3988,16 @@ async def animated_card_action(callback: CallbackQuery) -> None:
     temporary_message_id = None
     try:
         source = get_source(draft["source_id"]) if draft["source_id"] else None
+        card_title = title_from_post(draft["text"])
+        card_category = detect_category(
+            card_title,
+            f"{draft['text']}\n{draft['original_text'] or ''}",
+        )
         media_type, media_id, temporary_message_id = await upload_animated_title_card(
-            title_from_post(draft["text"]),
+            card_title,
             time.time_ns(),
             int(source["animated_theme"]) if source else None,
+            category=card_category,
         )
         caption = getattr(callback.message, "caption", None)
         await callback.message.edit_media(

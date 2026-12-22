@@ -550,7 +550,7 @@ def test_auto_publish_waits_for_followup_mod_file(tmp_path, monkeypatch):
             return "document", "bot-file-id", None
         return None, None, None
 
-    async def fake_title_card(title, variation, theme=None):
+    async def fake_title_card(title, variation, theme=None, category=None):
         return "animation", "title-file-id", 900
 
     async def fake_sleep(seconds):
@@ -1412,6 +1412,25 @@ def test_animated_card_uses_bundled_cyrillic_font():
     assert font.getlength("КРАСИВЫЙ ЗАГОЛОВОК") > 0
 
 
+def test_animated_card_detects_post_category_for_fire_badge():
+    assert animated_cards.detect_category("Новый мод", "") == "МОД"
+    assert animated_cards.detect_category("Сборка модов", "моды для выживания") == "СБОРКА"
+    assert animated_cards.detect_category("Карта мира", "новый мод") == "КАРТА"
+    assert animated_cards.detect_category("Текстуры 16x16", "") == "ТЕКСТУРЫ"
+    assert animated_cards.detect_category("Шейдеры для слабых ПК", "") == "ШЕЙДЕРЫ"
+    assert animated_cards.detect_category("Просто пост", "без тегов") == "НОВОСТЬ"
+
+
+def test_animated_card_renders_fire_category_badge(tmp_path):
+    first = animated_cards.render_animated_card(
+        "Crystal Tools", tmp_path / "mod.gif", 4, 1, 480, 270, 8, 90, category="МОД"
+    )
+    second = animated_cards.render_animated_card(
+        "Crystal Tools", tmp_path / "map.gif", 4, 1, 480, 270, 8, 90, category="КАРТА"
+    )
+    assert first.read_bytes() != second.read_bytes()
+
+
 def test_animated_card_uses_multiple_bundled_font_families():
     assert len(animated_cards.FONT_FAMILIES) >= 6
     for family in animated_cards.FONT_FAMILIES:
@@ -1461,8 +1480,8 @@ def test_regenerate_and_disable_generated_card_callbacks(tmp_path, monkeypatch):
     monkeypatch.setattr(bot, "delete_temp_message", lambda *_args: asyncio.sleep(0))
     uploaded = []
 
-    async def fake_upload(title, variation, theme=None):
-        uploaded.append((title, variation))
+    async def fake_upload(title, variation, theme=None, category=None):
+        uploaded.append((title, variation, category))
         return "animation", "new-file-id", 700
 
     monkeypatch.setattr(bot, "upload_animated_title_card", fake_upload)
@@ -1491,6 +1510,7 @@ def test_regenerate_and_disable_generated_card_callbacks(tmp_path, monkeypatch):
     regenerate = FakeCallback(f"card:{draft_id}")
     asyncio.run(bot.animated_card_action(regenerate))
     assert uploaded and uploaded[0][0] == "Новое оружие"
+    assert uploaded[0][2] == "НОВОСТЬ"
     assert bot.get_any_draft(draft_id)["media_id"] == "new-file-id"
     assert regenerate.message.media.media == "new-file-id"
 

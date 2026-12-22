@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+import re
 import unicodedata
 from pathlib import Path
 
@@ -33,6 +34,83 @@ FONT_PATHS = {
 }
 FONT_FAMILIES = tuple(FONT_PATHS)
 MOTION_STYLES = ("wave", "bounce", "shimmer")
+CATEGORY_RULES = (
+    (
+        "СБОРКА",
+        (
+            r"\bсборк(?:а|и|у|е|ой|ам|ами|ах)\b",
+            r"\bmodpacks?\b",
+            r"\bмодпак[а-я]*\b",
+        ),
+        False,
+    ),
+    (
+        "ШЕЙДЕРЫ",
+        (r"\bшейдер[а-я]*\b", r"\bshaders?\b"),
+        False,
+    ),
+    (
+        "ТЕКСТУРЫ",
+        (r"\bтекстур[а-я]*\b", r"\bresource ?packs?\b", r"\bресурспак[а-я]*\b"),
+        False,
+    ),
+    (
+        "КАРТА",
+        (
+            r"\bкарт(?:а|ы|у|е|ой|ам|ами|ах)\b",
+            r"\bmaps?\b",
+            r"\bприключени[ея]\b",
+        ),
+        False,
+    ),
+    (
+        "АДДОН",
+        (r"\bаддон[а-я]*\b", r"\baddons?\b"),
+        False,
+    ),
+    (
+        "ДАТАПАК",
+        (r"\bдатапак[а-я]*\b", r"\bdatapacks?\b"),
+        False,
+    ),
+    (
+        "ПЛАГИН",
+        (r"\bплагин[а-я]*\b", r"\bplugins?\b"),
+        False,
+    ),
+    (
+        "СКИНЫ",
+        (r"\bскин(?:ы|ов|ам|ами|ах|пак[а-я]*)?\b", r"\bskins?\b", r"\bskinpacks?\b"),
+        False,
+    ),
+    (
+        "СИД",
+        (r"\bсид(?:ы|ов|ам|ами|ах)?\b", r"\bseeds?\b"),
+        False,
+    ),
+    (
+        "МОД",
+        (
+            r"\bмод(?:ы|ов|ам|ами|ах|а|у|ом|е|и|ик[а-я]*|ин[а-я]*|ификац[а-я]*)?\b",
+            r"\bmods?\b",
+            r"\bmodding\b",
+        ),
+        True,
+    ),
+    (
+        "ОБНОВЛЕНИЕ",
+        (r"\bобновлен[а-я]*\b", r"\bupdates?\b"),
+        True,
+    ),
+)
+DEFAULT_CATEGORY = "НОВОСТЬ"
+FIRE_STOPS = (
+    (150, 20, 0),
+    (255, 78, 0),
+    (255, 152, 16),
+    (255, 216, 72),
+    (255, 248, 208),
+)
 
 
 def _font(
@@ -169,6 +247,136 @@ def _mix(first: tuple[int, int, int], second: tuple[int, int, int], amount: floa
     )
 
 
+def detect_category(title: str, text: str = "") -> str:
+    """Detects the post type (mod, map, texture pack, etc.) from its Russian/English text."""
+    title_text = _clean_title(title).lower()
+    body_text = _clean_title(text).lower()
+    best_label = DEFAULT_CATEGORY
+    best_score = 0
+    for label, patterns, is_generic in CATEGORY_RULES:
+        title_hits = sum(
+            len(re.findall(pattern, title_text, flags=re.IGNORECASE)) for pattern in patterns
+        )
+        body_hits = sum(
+            len(re.findall(pattern, body_text, flags=re.IGNORECASE)) for pattern in patterns
+        )
+        # Specific content types (map, textures, shader) outrank generic "mod"/"update".
+        weight = 1 if is_generic else 2
+        score = (title_hits * 4 + body_hits) * weight
+        if score > best_score:
+            best_label, best_score = label, score
+    return best_label
+
+
+def _category_label(category: str | None, title: str, text: str = "") -> str:
+    if category:
+        label = _clean_title(category).upper()
+        if label:
+            return label[:14]
+    return detect_category(title, text)
+
+
+def _fire_color(position: float) -> tuple[int, int, int]:
+    position = max(0.0, min(1.0, position)) * (len(FIRE_STOPS) - 1)
+    index = min(int(position), len(FIRE_STOPS) - 2)
+    return _mix(FIRE_STOPS[index], FIRE_STOPS[index + 1], position - index)
+
+
+def _draw_fire_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    left_x: float,
+    baseline_y: float,
+    phase: float,
+) -> None:
+    """Draws letters with flickering flame colors and a hot ember outline."""
+    size = max(14, getattr(font, "size", 22))
+    widths = [draw.textlength(character, font=font) for character in text]
+    denominator = max(1, len(text) - 1)
+    x = left_x
+    for index, (character, width) in enumerate(zip(text, widths)):
+        if character != " ":
+            flicker = math.sin(phase * math.tau * 2 + index * 0.9)
+            offset_y = size * 0.055 * flicker
+            position = index / denominator + 0.16 * math.sin(
+                phase * math.tau - index * 0.6
+            )
+            color = _fire_color(0.22 + 0.66 * max(0.0, min(1.0, position)))
+            draw.text(
+                (x, baseline_y + offset_y),
+                character,
+                font=font,
+                fill=(116, 16, 0),
+                anchor="ls",
+                stroke_width=max(3, size // 5),
+                stroke_fill=(116, 16, 0),
+            )
+            draw.text(
+                (x, baseline_y + offset_y),
+                character,
+                font=font,
+                fill=color,
+                anchor="ls",
+                stroke_width=max(2, size // 9),
+                stroke_fill=(255, 92, 0),
+            )
+            draw.text(
+                (x, baseline_y + offset_y),
+                character,
+                font=font,
+                fill=color,
+                anchor="ls",
+            )
+        x += width
+
+
+def _draw_flame_icon(
+    draw: ImageDraw.ImageDraw,
+    center_x: float,
+    bottom_y: float,
+    size: float,
+    phase: float,
+) -> None:
+    flicker = math.sin(phase * math.tau * 2)
+    sway = math.sin(phase * math.tau) * 0.16
+    height = size * (1.06 + 0.12 * flicker)
+    half = size * 0.36
+    outer = [
+        (center_x + size * 0.12 * sway, bottom_y - height),
+        (center_x + half * 0.85, bottom_y - height * 0.52),
+        (center_x + half, bottom_y - height * 0.22),
+        (center_x + half * 0.58, bottom_y),
+        (center_x - half * 0.58, bottom_y),
+        (center_x - half, bottom_y - height * 0.24),
+        (center_x - half * 0.68, bottom_y - height * 0.5),
+        (center_x - size * 0.05 + size * 0.08 * sway, bottom_y - height * 0.32),
+    ]
+    draw.polygon(outer, fill=(255, 74, 0))
+    inner_height = height * 0.68
+    inner_half = half * 0.55
+    inner = [
+        (center_x + size * 0.06 * sway, bottom_y - inner_height),
+        (center_x + inner_half, bottom_y - inner_height * 0.38),
+        (center_x + inner_half * 0.6, bottom_y),
+        (center_x - inner_half * 0.6, bottom_y),
+        (center_x - inner_half, bottom_y - inner_height * 0.34),
+    ]
+    draw.polygon(inner, fill=(255, 206, 48))
+    core_height = inner_height * 0.55
+    core_half = inner_half * 0.45
+    draw.polygon(
+        [
+            (center_x, bottom_y - core_height),
+            (center_x + core_half, bottom_y - core_height * 0.15),
+            (center_x + core_half * 0.5, bottom_y),
+            (center_x - core_half * 0.5, bottom_y),
+            (center_x - core_half, bottom_y - core_height * 0.15),
+        ],
+        fill=(255, 248, 200),
+    )
+
+
 def _draw_animated_title(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -247,6 +455,7 @@ def render_animated_card(
     height: int = 360,
     frame_count: int = 12,
     frame_duration_ms: int = 100,
+    category: str | None = None,
 ) -> Path:
     """Render a compact looping title GIF with a deterministic visual variation."""
     destination = Path(destination)
@@ -254,6 +463,7 @@ def render_animated_card(
     height = max(180, min(540, int(height)))
     frame_count = max(6, min(24, int(frame_count)))
     frame_duration_ms = max(60, min(250, int(frame_duration_ms)))
+    category_text = _category_label(category, title)
     size = (width, height)
     digest = hashlib.sha256(f"{title}:{variation}".encode()).digest()
     seed = int.from_bytes(digest[:8], "big")
@@ -354,31 +564,87 @@ def render_animated_card(
         # Moving accent underline below the title panel.
         underline_width = int(width * (0.20 + 0.07 * (0.5 + 0.5 * math.sin(phase * math.tau))))
         underline_x = width // 2 - underline_width // 2
-        underline_y = int(height * 0.765)
+        underline_y = int(height * 0.742)
         draw.rounded_rectangle(
             (underline_x, underline_y, underline_x + underline_width, underline_y + 4),
             radius=2,
             fill=_mix(accent, secondary, 0.5 + 0.5 * math.sin(phase * math.tau)),
         )
-        label_font = _font(max(12, width // 42), bold=False)
-        label = "MODS  •  MAPS  •  ADD-ONS"
-        label_width = draw.textlength(label, font=label_font)
-        label_x = (width - label_width) // 2
-        label_y = int(height * 0.835)
-        pad_x, pad_y = int(width * 0.025), int(height * 0.025)
+
+        # Animated fire-text post type badge: МОД, КАРТА, ТЕКСТУРЫ, ШЕЙДЕРЫ...
+        fire_font = _font(max(16, width // 27), bold=True, family="Russo One")
+        fire_size = max(14, getattr(fire_font, "size", 20))
+        flame_size = fire_size * 0.95
+        flame_width = flame_size * 0.72
+        flame_gap = max(6, width // 90)
+        category_width = draw.textlength(category_text, font=fire_font)
+        content_width = flame_width + flame_gap + category_width
+        pad_x = max(12, int(width * 0.028))
+        pad_y = max(6, int(height * 0.022))
+        badge_center_y = int(height * 0.826)
+        badge_left = width / 2 - content_width / 2 - pad_x
+        badge_right = width / 2 + content_width / 2 + pad_x
+        badge_top = badge_center_y - fire_size / 2 - pad_y
+        badge_bottom = badge_center_y + fire_size / 2 + pad_y
+        if badge_bottom > height - max(10, height // 24):
+            badge_bottom = height - max(10, height // 24) - 1
+            badge_top = badge_bottom - fire_size - pad_y * 2
+            badge_center_y = (badge_top + badge_bottom) / 2
         draw.rounded_rectangle(
-            (
-                label_x - pad_x,
-                label_y - pad_y,
-                label_x + label_width + pad_x,
-                label_y + int(height * 0.06) + pad_y,
-            ),
-            radius=max(8, width // 48),
-            fill=tuple(int(channel * 0.62) for channel in background),
-            outline=tuple(int(channel * 0.42) for channel in secondary),
+            (badge_left - 2, badge_top - 2, badge_right + 2, badge_bottom + 2),
+            radius=max(10, width // 40),
+            outline=(255, 96, 0),
+            width=max(1, width // 320),
+        )
+        draw.rounded_rectangle(
+            (badge_left, badge_top, badge_right, badge_bottom),
+            radius=max(9, width // 44),
+            fill=tuple(int(channel * 0.5) for channel in background),
+            outline=(150, 42, 8),
             width=1,
         )
-        draw.text((label_x, label_y), label, font=label_font, fill=secondary)
+        # Rising embers around the fire badge.
+        for ember_index in range(5):
+            ember_phase = (phase + ember_index * 0.21) % 1.0
+            ember_x = (
+                width / 2
+                + (ember_index - 2) * content_width * 0.22
+                + math.sin(phase * math.tau + ember_index * 1.7) * width * 0.012
+            )
+            ember_y = badge_top - ember_phase * height * 0.05
+            ember_color = _mix(
+                background,
+                _fire_color(0.45 + 0.4 * ember_phase),
+                1.0 - ember_phase * 0.75,
+            )
+            ember_radius = 1 + ember_index % 2
+            draw.ellipse(
+                (
+                    ember_x - ember_radius,
+                    ember_y - ember_radius,
+                    ember_x + ember_radius,
+                    ember_y + ember_radius,
+                ),
+                fill=ember_color,
+            )
+        content_left = width / 2 - content_width / 2
+        ascent, descent = fire_font.getmetrics()
+        fire_baseline = badge_center_y + (ascent - descent) / 2
+        _draw_flame_icon(
+            draw,
+            content_left + flame_width / 2,
+            fire_baseline - 1,
+            flame_size,
+            phase,
+        )
+        _draw_fire_text(
+            draw,
+            category_text,
+            fire_font,
+            content_left + flame_width + flame_gap,
+            fire_baseline,
+            phase,
+        )
         frames.append(image.convert("P", palette=Image.Palette.ADAPTIVE, colors=96))
 
     destination.parent.mkdir(parents=True, exist_ok=True)
