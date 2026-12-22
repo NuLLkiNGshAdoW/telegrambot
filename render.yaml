@@ -33,6 +33,18 @@ services:
         value: "0.4"
       - key: MAX_GEMINI_INPUT_CHARS
         value: "8000"
+      - key: AI_PROVIDER
+        value: auto
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://api.openai.com/v1
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: OPENAI_TIMEOUT_SECONDS
+        value: "60"
+      - key: OPENAI_TEMPERATURE
+        value: "0.4"
       - key: MAX_PUBLISH_ATTEMPTS
         value: "5"
       - key: ANIMATED_TITLE_CARDS

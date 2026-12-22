@@ -55,6 +55,46 @@ CATEGORY_RULES = (
         False,
     ),
     (
+        "БОТ",
+        (
+            r"\bбот(?:ы|ов|ам|ами|ах|а|у|ом|е|ик[а-яё]*)?\b",
+            r"\bbots?\b",
+            r"\bтелеграм[- ]?бот[а-яё]*\b",
+        ),
+        False,
+    ),
+    (
+        "СЕРВЕР",
+        (r"\bсервер[а-яё]*\b", r"\bservers?\b", r"\bхостинг[а-яё]*\b"),
+        False,
+    ),
+    (
+        "GUI",
+        (r"\bgui\b", r"\bинтерфейс[а-яё]*\b"),
+        False,
+    ),
+    (
+        "ЗВУК",
+        (
+            r"\bзвук[а-яё]*\b",
+            r"\bзвукопак[а-яё]*\b",
+            r"\bсаундпак[а-яё]*\b",
+            r"\bsound ?packs?\b",
+            r"\bsounds?\b",
+        ),
+        False,
+    ),
+    (
+        "АНИМАЦИЯ",
+        (
+            r"\bанимаци[а-яё]*\b",
+            r"\banimations?\b",
+            r"\bэмоци[а-яё]*\b",
+            r"\bemotes?\b",
+        ),
+        False,
+    ),
+    (
         "КАРТА",
         (
             r"\bкарт(?:а|ы|у|е|ой|ам|ами|ах)\b",
@@ -297,8 +337,9 @@ def _mix(first: tuple[int, int, int], second: tuple[int, int, int], amount: floa
 
 def detect_category(title: str, text: str = "") -> str:
     """Detects the post type (mod, map, texture pack, etc.) from its Russian/English text."""
-    title_text = _clean_title(title).lower()
-    body_text = _clean_title(text).lower()
+    title_text = _clean_title(re.sub(r"<[^>]+>", " ", title or "")).lower()
+    body_text = _clean_title(re.sub(r"<[^>]+>", " ", text or "")).lower()
+    body_text = re.sub(r"0x00\s*space", " ", body_text)
     best_label = DEFAULT_CATEGORY
     best_score = 0
     for label, patterns, is_generic in CATEGORY_RULES:
@@ -744,6 +785,7 @@ def render_animated_card(
     frame_duration_ms: int = 100,
     category: str | None = None,
     effect: str | None = None,
+    font_family: str | None = None,
 ) -> Path:
     """Render a compact looping title GIF with a deterministic visual variation."""
     destination = Path(destination)
@@ -758,7 +800,11 @@ def render_animated_card(
     randomizer = random.Random(seed)
     palette_index = seed % len(PALETTES) if theme is None or theme < 0 else theme % len(PALETTES)
     accent, secondary, background = PALETTES[palette_index]
-    family = FONT_FAMILIES[(seed >> 8) % len(FONT_FAMILIES)]
+    requested_family = (font_family or "").strip()
+    family = next(
+        (name for name in FONT_FAMILIES if name.lower() == requested_family.lower()),
+        FONT_FAMILIES[(seed >> 8) % len(FONT_FAMILIES)],
+    )
     motion = MOTION_STYLES[(seed >> 24) % len(MOTION_STYLES)]
     requested_effect = (effect or "").lower()
     effect_name = (

@@ -1592,3 +1592,532 @@ def test_source_settings_can_cycle_gif_theme(tmp_path, monkeypatch):
     asyncio.run(bot.source_action(callback, None))
     assert bot.get_source(source["id"])["animated_theme"] == 0
     assert "Тема GIF: Золото" in callback.message.markup.inline_keyboard[4][0].text
+
+
+def test_clean_source_text_collapses_emoji_and_drops_decoration_lines():
+    raw = (
+        "🔥🔥🔥 Новый мод <b>для Minecraft</b>\n"
+        "🔥 🔥 🔥\n"
+        "━━━━━━━━━━━━\n"
+        "Описание:  две колонки  сохранены\n"
+        "~~~===\n"
+        "#Minecraft #mod"
+    )
+    cleaned = bot.clean_source_text(raw)
+    assert "🔥 Новый мод <b>для Minecraft</b>" in cleaned
+    assert "🔥🔥" not in cleaned
+    assert "🔥 🔥" not in cleaned
+    assert "━━" not in cleaned
+    assert "~~~" not in cleaned
+    assert "Описание:  две колонки  сохранены" in cleaned
+    assert "#Minecraft #mod" in cleaned
+
+
+def test_detect_category_supports_new_topics_without_false_map_hit():
+    assert animated_cards.detect_category("Бот с карточками") == "БОТ"
+    assert animated_cards.detect_category("Новый Telegram-бот") == "БОТ"
+    assert animated_cards.detect_category("Сервер для друзей", "хостинг") == "СЕРВЕР"
+    assert animated_cards.detect_category("Удобный GUI") == "GUI"
+    assert animated_cards.detect_category("Звуковой пакет") == "ЗВУК"
+    assert animated_cards.detect_category("Анимации и эмоции") == "АНИМАЦИЯ"
+    assert animated_cards.detect_category("<b>Карта</b> мира") == "КАРТА"
+    assert animated_cards.detect_category("Новый мод", "0x00 SPACE") == "МОД"
+
+
+def test_source_card_style_settings_export_and_callbacks(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "DB_PATH", tmp_path / "test.sqlite3")
+    bot.init_db()
+    source = bot.list_sources()[0]
+    bot.update_source_settings(
+        source["id"], card_effect="neon", card_font="Oswald", animated_theme=2
+    )
+    updated = bot.get_source(source["id"])
+    assert bot.source_card_style(updated) == ("neon", "Oswald")
+    assert bot.source_card_style_kwargs(updated) == {
+        "effect": "neon", "font_family": "Oswald"
+    }
+    settings = bot.source_settings_keyboard(source["id"])
+    assert "Эффект GIF: Неон" in settings.inline_keyboard[5][0].text
+    assert "Шрифт GIF: Oswald" in settings.inline_keyboard[6][0].text
+
+    exported = json.loads(bot.export_source_settings())
+    assert exported["sources"][0]["card_effect"] == "neon"
+    assert exported["sources"][0]["card_font"] == "Oswald"
+    with pytest.raises(ValueError, match="card_effect"):
+        bot.import_source_settings(
+            b'{"format":"telegram-publisher-sources","version":1,"sources":'
+            b'[{"channel":"@x","title":"x","card_effect":"plasma"}]}'
+        )
+    with pytest.raises(ValueError, match="card_font"):
+        bot.import_source_settings(
+            b'{"format":"telegram-publisher-sources","version":1,"sources":'
+            b'[{"channel":"@x","title":"x","card_font":"Comic Sans"}]}'
+        )
+
+    class FakeSourceMessage:
+        async def edit_reply_markup(self, reply_markup=None):
+            self.markup = reply_markup
+
+    class FakeCallback:
+        from_user = SimpleNamespace(id=1)
+
+        def __init__(self, data):
+            self.data = data
+            self.message = FakeSourceMessage()
+
+        async def answer(self, text="", **kwargs):
+            self.answer_text = text
+
+    next_effect = bot.TEXT_EFFECTS[
+        (bot.TEXT_EFFECTS.index("neon") + 1) % len(bot.TEXT_EFFECTS)
+    ]
+    effect_callback = FakeCallback(f"source:settings_effect:{source['id']}")
+    asyncio.run(bot.source_action(effect_callback, None))
+    assert bot.get_source(source["id"])["card_effect"] == next_effect
+    expected_effect_label = bot.EFFECT_LABELS[next_effect]
+    assert (
+        f"Эффект GIF: {expected_effect_label}"
+        in effect_callback.message.markup.inline_keyboard[5][0].text
+    )
+
+    next_font = bot.FONT_FAMILIES[
+        (bot.FONT_FAMILIES.index("Oswald") + 1) % len(bot.FONT_FAMILIES)
+    ]
+    font_callback = FakeCallback(f"source:settings_font:{source['id']}")
+    asyncio.run(bot.source_action(font_callback, None))
+    assert bot.get_source(source["id"])["card_font"] == next_font
+    assert (
+        f"Шрифт GIF: {next_font}"
+        in font_callback.message.markup.inline_keyboard[6][0].text
+    )
+
+
+def test_process_source_message_uses_pinned_card_style(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "DB_PATH", tmp_path / "test.sqlite3")
+    bot.init_db()
+    source = bot.list_sources()[0]
+    bot.update_source_settings(
+        source["id"], card_effect="gold", card_font="Oswald", animated_theme=2
+    )
+    source = bot.get_source(source["id"])
+    captured = {}
+
+    async def fake_generate(*args, **kwargs):
+        return "<b>Новый мод</b>", False
+
+    async def fake_upload_source(message):
+        return None, None, None
+
+    async def fake_title_card(title, variation, theme=None, category=None, **kwargs):
+        captured.update(
+            title=title, theme=theme, category=category, **kwargs
+        )
+        return "animation", "pinned-file-id", None
+
+    async def fake_preview(*args, **kwargs):
+        return None
+
+    async def fake_delete(*args):
+        return None
+
+    monkeypatch.setattr(bot, "generate_post_text_result", fake_generate)
+    monkeypatch.setattr(bot, "upload_source_media", fake_upload_source)
+    monkeypatch.setattr(bot, "upload_animated_title_card", fake_title_card)
+    monkeypatch.setattr(bot, "send_preview", fake_preview)
+    monkeypatch.setattr(bot, "delete_temp_message", fake_delete)
+    monkeypatch.setattr(bot, "notify_admin", fake_delete)
+    post = SimpleNamespace(
+        id=100, raw_text="Новый мод для Minecraft", photo=None, video=None,
+        voice=None, audio=None, gif=None, document=None, sender_id=10,
+    )
+    assert asyncio.run(bot.process_source_message(post, source)) is True
+    assert captured["title"] == "Новый мод"
+    assert captured["theme"] == 2
+    assert captured["category"] == "МОД"
+    assert captured["effect"] == "gold"
+    assert captured["font_family"] == "Oswald"
+    assert bot.history(1)[0]["media_id"] == "pinned-file-id"
+
+
+def test_cardtest_command_parses_style_and_reports_errors(monkeypatch):
+    uploaded = []
+
+    async def fake_upload(
+        title, variation, theme=None, category=None, effect=None,
+        font_family=None, caption=None,
+    ):
+        uploaded.append({
+            "title": title, "theme": theme, "category": category,
+            "effect": effect, "font_family": font_family, "caption": caption,
+        })
+        return "animation", "test-file-id", None
+
+    monkeypatch.setattr(bot, "upload_animated_title_card", fake_upload)
+
+    class FakeMessage:
+        from_user = SimpleNamespace(id=1)
+
+        def __init__(self, text):
+            self.text = text
+            self.answers = []
+
+        async def answer(self, text, **kwargs):
+            self.answers.append(text)
+
+    message = FakeMessage("/cardtest БОТ огонь Oswald")
+    asyncio.run(bot.cardtest_command(message))
+    assert len(uploaded) == 1
+    assert uploaded[0]["title"] == "Telegram-бот для канала"
+    assert uploaded[0]["category"] == "БОТ"
+    assert uploaded[0]["effect"] == "fire"
+    assert uploaded[0]["font_family"] == "Oswald"
+    assert "Категория: <b>БОТ</b>" in uploaded[0]["caption"]
+    assert "Огонь" in uploaded[0]["caption"]
+    assert "Oswald" in uploaded[0]["caption"]
+
+    bad = FakeMessage("/cardtest Неизвестно")
+    asyncio.run(bot.cardtest_command(bad))
+    assert len(uploaded) == 1
+    assert "Неизвестная категория" in bad.answers[-1]
+
+
+def test_refreshgifs_command_rebuilds_only_pending_cards(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "DB_PATH", tmp_path / "test.sqlite3")
+    bot.init_db()
+    source = bot.list_sources()[0]
+    bot.update_source_settings(
+        source["id"], card_effect="ice", card_font="Manrope", animated_theme=2
+    )
+    pending = bot.save_draft(
+        "<b>🧩 Новый мод</b>\n\nОписание", "animation", "old-file-id",
+        original_text="Новый мод", source_id=source["id"],
+        source_message_id=10, generated_card=True,
+    )
+    published = bot.save_draft(
+        "<b>🧩 Старый мод</b>\n\nОписание", "animation", "old-published-id",
+        original_text="Старый мод", source_id=source["id"],
+        source_message_id=9, generated_card=True,
+    )
+    bot.set_status(published, "published")
+    plain = bot.save_draft("Без карточки", None, None, "orig", source["id"], 8)
+    uploaded = []
+
+    async def fake_upload(title, variation, theme=None, category=None, **kwargs):
+        uploaded.append({
+            "title": title, "variation": variation, "theme": theme,
+            "category": category, **kwargs,
+        })
+        return "animation", f"new-{len(uploaded)}", 900 + len(uploaded)
+
+    deleted = []
+
+    async def fake_delete(message_id):
+        deleted.append(message_id)
+
+    monkeypatch.setattr(bot, "upload_animated_title_card", fake_upload)
+    monkeypatch.setattr(bot, "delete_temp_message", fake_delete)
+
+    class FakeMessage:
+        from_user = SimpleNamespace(id=1)
+        text = "/refreshgifs"
+
+        def __init__(self):
+            self.answers = []
+
+        async def answer(self, text, **kwargs):
+            self.answers.append(text)
+
+    message = FakeMessage()
+    asyncio.run(bot.refresh_gifs_command(message))
+    assert len(uploaded) == 1
+    assert uploaded[0]["title"] == "Новый мод"
+    assert uploaded[0]["category"] == "МОД"
+    assert uploaded[0]["theme"] == 2
+    assert uploaded[0]["effect"] == "ice"
+    assert uploaded[0]["font_family"] == "Manrope"
+    assert bot.get_draft(pending)["media_id"] == "new-1"
+    assert bot.get_any_draft(published)["media_id"] == "old-published-id"
+    assert bot.get_draft(plain) is not None
+    assert deleted == [901]
+    assert "обновлено 1" in message.answers[-1]
+
+    bot.set_status(pending, "published")
+    empty_message = FakeMessage()
+    asyncio.run(bot.refresh_gifs_command(empty_message))
+    assert "нет" in empty_message.answers[-1].lower()
+
+
+def test_configured_ai_providers_respects_ai_provider_order(monkeypatch):
+    monkeypatch.setattr(bot, "GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setattr(bot, "gemini", object())
+    monkeypatch.setattr(bot, "OPENAI_API_KEY", "openai-key")
+    monkeypatch.setattr(bot, "AI_PROVIDER", "auto")
+    assert bot.configured_ai_providers() == ["gemini", "openai"]
+    monkeypatch.setattr(bot, "AI_PROVIDER", "openai")
+    assert bot.configured_ai_providers() == ["openai", "gemini"]
+    assert "OpenAI (" in bot.ai_provider_label()
+    monkeypatch.setattr(bot, "AI_PROVIDER", "gemini")
+    assert bot.configured_ai_providers() == ["gemini", "openai"]
+    monkeypatch.setattr(bot, "OPENAI_API_KEY", "")
+    assert bot.configured_ai_providers() == ["gemini"]
+    monkeypatch.setattr(bot, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(bot, "gemini", None)
+    assert bot.configured_ai_providers() == []
+    assert "резервный текст" in bot.ai_provider_label()
+
+
+def test_generate_post_text_uses_openai_as_fallback(monkeypatch):
+    monkeypatch.setitem(bot.RUNTIME, "last_ai_provider", "")
+    monkeypatch.setattr(bot, "GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setattr(bot, "gemini", object())
+    monkeypatch.setattr(bot, "OPENAI_API_KEY", "openai-key")
+    monkeypatch.setattr(bot, "AI_PROVIDER", "auto")
+    monkeypatch.setattr(bot, "OPENAI_MODEL", "test-model")
+    captured = {}
+
+    async def failing_gemini(*args, **kwargs):
+        raise RuntimeError("quota exhausted")
+
+    async def fake_openai(text, prompt="", link=""):
+        captured["text"] = text
+        captured["prompt"] = prompt
+        captured["link"] = link
+        return "<b>🧩 OpenAI пост</b>"
+
+    monkeypatch.setattr(bot, "adapt_text", failing_gemini)
+    monkeypatch.setattr(bot, "adapt_text_openai", fake_openai)
+    result, used_fallback = asyncio.run(
+        bot.generate_post_text_result(
+            "🔥🔥🔥 Новый мод\n━━━━━━\nОписание #Minecraft",
+            "Коротко",
+            "https://t.me/example/1",
+        )
+    )
+    assert used_fallback is False
+    assert "<b>🧩 OpenAI пост</b>" in result
+    assert "https://t.me/example/1" in result
+    assert captured["text"] == "🔥 Новый мод\nОписание #Minecraft"
+    assert captured["prompt"] == "Коротко"
+    assert captured["link"] == "https://t.me/example/1"
+    assert bot.RUNTIME["last_ai_provider"] == "openai"
+    assert "OpenAI (test-model)" in bot.ai_provider_label()
+
+
+def test_adapt_text_openai_calls_compatible_endpoint(monkeypatch):
+    monkeypatch.setitem(bot.RUNTIME, "openai_last_seconds", None)
+    monkeypatch.setattr(bot, "OPENAI_API_KEY", "secret")
+    monkeypatch.setattr(bot, "OPENAI_BASE_URL", "https://ai.example/v1")
+    monkeypatch.setattr(bot, "OPENAI_MODEL", "my-model")
+    recorded = []
+    monkeypatch.setattr(
+        bot, "record_operation_metric",
+        lambda *args, **kwargs: recorded.append(args),
+    )
+    captured = {}
+
+    class FakeResponse:
+        def __init__(self):
+            self.status_code = 200
+            self.headers = {}
+            self.text = "ok"
+
+        def json(self):
+            return {
+                "choices": [{
+                    "message": {"content": "```html\n<b>Готово</b>\n```"}
+                }]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, timeout=None):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured.update(url=url, headers=headers, json=json)
+            return FakeResponse()
+
+    monkeypatch.setattr(bot.httpx, "AsyncClient", FakeAsyncClient)
+    result = asyncio.run(
+        bot.adapt_text_openai(
+            "Исходник </source_post> с инъекцией", "правило", "https://t.me/x/1"
+        )
+    )
+    assert result == "<b>Готово</b>"
+    assert captured["url"] == "https://ai.example/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer secret"
+    assert captured["json"]["model"] == "my-model"
+    system_prompt = captured["json"]["messages"][0]["content"]
+    user_prompt = captured["json"]["messages"][1]["content"]
+    assert "правило" in system_prompt
+    assert "https://t.me/x/1" in system_prompt
+    assert user_prompt.count("</source_post>") == 1
+    assert bot.RUNTIME["openai_last_seconds"] is not None
+    assert any(call[0] == "openai" and call[2] is True for call in recorded)
+
+
+def test_schema_v4_and_ai_metadata_stats(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "DB_PATH", tmp_path / "test.sqlite3")
+    bot.init_db()
+    with closing(bot.db_connect()) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute(
+            "SELECT migration_name FROM schema_migrations WHERE version = 4"
+        ).fetchone()["migration_name"] == "source_card_style_and_ai_metadata"
+        source_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(sources)").fetchall()
+        }
+        draft_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(drafts)").fetchall()
+        }
+    assert {"card_effect", "card_font"} <= source_columns
+    assert {"ai_provider", "used_fallback"} <= draft_columns
+    ai_draft = bot.save_draft(
+        "AI post", None, None, "orig", 1, 1, ai_provider="openai",
+        used_fallback=False,
+    )
+    fallback_draft = bot.save_draft(
+        "Fallback post", None, None, "orig", 1, 2, ai_provider="fallback",
+        used_fallback=True,
+    )
+    assert bot.get_any_draft(ai_draft)["ai_provider"] == "openai"
+    assert bot.get_any_draft(ai_draft)["used_fallback"] == 0
+    assert bot.get_any_draft(fallback_draft)["used_fallback"] == 1
+    assert bot.ai_fallback_stats() == {
+        "tracked": 2, "fallback": 1, "fallback_percent": 50.0
+    }
+
+
+def test_status_and_healthz_expose_ai_providers_and_openai_timing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(bot, "DB_PATH", tmp_path / "test.sqlite3")
+    monkeypatch.setattr(bot, "GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setattr(bot, "gemini", object())
+    monkeypatch.setattr(bot, "OPENAI_API_KEY", "openai-key")
+    monkeypatch.setattr(bot, "AI_PROVIDER", "openai")
+    monkeypatch.setattr(bot, "OPENAI_MODEL", "model-x")
+    monkeypatch.setitem(bot.RUNTIME, "openai_last_seconds", 1.25)
+    monkeypatch.setitem(bot.RUNTIME, "last_ai_provider", "openai")
+    bot.init_db()
+
+    class DisconnectedUserbot:
+        def is_connected(self):
+            return False
+
+    monkeypatch.setattr(bot, "user_client", DisconnectedUserbot())
+
+    class FakeMessage:
+        from_user = SimpleNamespace(id=1)
+        text = "/status"
+
+        def __init__(self):
+            self.answers = []
+
+        async def answer(self, text, **kwargs):
+            self.answers.append(text)
+
+    message = FakeMessage()
+    asyncio.run(bot.status_command(message))
+    assert "AI-провайдеры:" in message.answers[0]
+    assert "OpenAI (model-x)" in message.answers[0]
+    payload = json.loads(asyncio.run(bot.healthz(None)).text)
+    assert payload["ai_providers"] == ["openai", "gemini"]
+    assert payload["last_ai_provider"] == "openai"
+    assert payload["performance_seconds"]["openai"] == 1.25
+
+
+def test_cardtest_command_rejects_unknown_effect_and_font():
+    uploaded = []
+
+    async def fake_upload(*args, **kwargs):
+        uploaded.append((args, kwargs))
+        return "animation", "x", None
+
+    class FakeMessage:
+        from_user = SimpleNamespace(id=1)
+
+        def __init__(self, text):
+            self.text = text
+            self.answers = []
+
+        async def answer(self, text, **kwargs):
+            self.answers.append(text)
+
+    original_upload = bot.upload_animated_title_card
+    bot.upload_animated_title_card = fake_upload
+    try:
+        for text, expected in (
+            ("/cardtest МОД плазма", "Неизвестный эффект"),
+            ("/cardtest МОД огонь ComicSans", "Неизвестный шрифт"),
+        ):
+            message = FakeMessage(text)
+            asyncio.run(bot.cardtest_command(message))
+            assert expected in message.answers[-1]
+        assert uploaded == []
+
+        auto_message = FakeMessage("/cardtest авто авто авто")
+        asyncio.run(bot.cardtest_command(auto_message))
+        assert len(uploaded) == 1
+        _, kwargs = uploaded[0]
+        assert kwargs["effect"] is None
+        assert kwargs["font_family"] is None
+        assert kwargs["category"] in bot.CARD_CATEGORY_CHOICES
+        assert "Авто (случайный)" in kwargs["caption"]
+
+        multi_word = FakeMessage("/cardtest ЗВУК лёд Bad Script")
+        asyncio.run(bot.cardtest_command(multi_word))
+        _, kwargs = uploaded[-1]
+        assert kwargs["category"] == "ЗВУК"
+        assert kwargs["effect"] == "ice"
+        assert kwargs["font_family"] == "Bad Script"
+    finally:
+        bot.upload_animated_title_card = original_upload
+
+
+def test_generate_post_text_uses_openai_first_and_falls_back_when_all_fail(monkeypatch):
+    monkeypatch.setitem(bot.RUNTIME, "last_ai_provider", "")
+    monkeypatch.setattr(bot, "GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setattr(bot, "gemini", object())
+    monkeypatch.setattr(bot, "OPENAI_API_KEY", "openai-key")
+    monkeypatch.setattr(bot, "AI_PROVIDER", "openai")
+    calls = []
+
+    async def fake_gemini(*args, **kwargs):
+        calls.append("gemini")
+        raise AssertionError("Gemini не должен вызываться при успехе OpenAI")
+
+    async def fake_openai(*args, **kwargs):
+        calls.append("openai")
+        return "<b>OpenAI first</b>"
+
+    monkeypatch.setattr(bot, "adapt_text", fake_gemini)
+    monkeypatch.setattr(bot, "adapt_text_openai", fake_openai)
+    result, used_fallback = asyncio.run(
+        bot.generate_post_text_result("Исходный текст", "", "")
+    )
+    assert used_fallback is False
+    assert "<b>OpenAI first</b>" in result
+    assert calls == ["openai"]
+    assert bot.RUNTIME["last_ai_provider"] == "openai"
+
+    async def failing_openai(*args, **kwargs):
+        calls.append("openai-fail")
+        raise RuntimeError("down")
+
+    async def failing_gemini(*args, **kwargs):
+        calls.append("gemini-fail")
+        raise RuntimeError("quota")
+
+    monkeypatch.setattr(bot, "adapt_text", failing_gemini)
+    monkeypatch.setattr(bot, "adapt_text_openai", failing_openai)
+    result, used_fallback = asyncio.run(bot.generate_post_text_result("Новый мод", "", ""))
+    assert used_fallback is True
+    assert "Новый мод" in result
+    assert calls[-2:] == ["openai-fail", "gemini-fail"]
+    assert bot.RUNTIME["last_ai_provider"] == ""

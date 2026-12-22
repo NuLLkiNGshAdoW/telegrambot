@@ -46,7 +46,12 @@ from google.genai import types
 from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
 
-from animated_cards import detect_category, render_animated_card
+from animated_cards import (
+    FONT_FAMILIES,
+    TEXT_EFFECTS,
+    detect_category,
+    render_animated_card,
+)
 from backup_storage import (
     upload_backup as upload_backup_to_s3,
     verify_backup_restore,
@@ -66,6 +71,9 @@ def required(name: str) -> str:
 
 BOT_TOKEN = required("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+AI_PROVIDER = os.getenv("AI_PROVIDER", "auto").strip().lower()
+if AI_PROVIDER not in {"auto", "gemini", "openai"}:
+    AI_PROVIDER = "auto"
 ADMIN_USER_ID = int(required("ADMIN_USER_ID"))
 ADMIN_USER_IDS = {
     int(value.strip())
@@ -84,6 +92,13 @@ TELEGRAM_API_HASH = required("TELEGRAM_API_HASH")
 TELETHON_SESSION = os.getenv("TELETHON_SESSION", "data/userbot")
 TELETHON_SESSION_STRING = os.getenv("TELETHON_SESSION_STRING", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_BASE_URL = os.getenv(
+    "OPENAI_BASE_URL", "https://api.openai.com/v1"
+).strip().rstrip("/")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+OPENAI_TIMEOUT_SECONDS = max(5.0, float(os.getenv("OPENAI_TIMEOUT_SECONDS", "60")))
+OPENAI_TEMPERATURE = float(os.getenv("OPENAI_TEMPERATURE", os.getenv("GEMINI_TEMPERATURE", "0.4")))
 DB_PATH = Path(os.getenv("DB_PATH", "data/bot.sqlite3"))
 LOG_PATH = Path(os.getenv("LOG_PATH", "data/bot.log"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
@@ -100,7 +115,7 @@ BACKUP_S3_PREFIX = os.getenv("BACKUP_S3_PREFIX", "telegram-publisher").strip("/"
 BACKUP_S3_ENDPOINT_URL = os.getenv("BACKUP_S3_ENDPOINT_URL", "").strip()
 BACKUP_S3_REGION = os.getenv("BACKUP_S3_REGION", "").strip()
 BASELINE_SCHEMA_VERSION = 1
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DATA_RETENTION_DAYS = max(7, int(os.getenv("DATA_RETENTION_DAYS", "30")))
 LOW_DISK_MB = max(50, int(os.getenv("LOW_DISK_MB", "200")))
 QUEUE_ALERT_PENDING_THRESHOLD = max(1, int(os.getenv("QUEUE_ALERT_PENDING_THRESHOLD", "20")))
@@ -172,8 +187,10 @@ RUNTIME: dict[str, object] = {
     "last_event_at": None,
     "last_published_at": None,
     "gemini_last_seconds": None,
+    "openai_last_seconds": None,
     "gif_last_seconds": None,
     "publish_last_seconds": None,
+    "last_ai_provider": "",
 }
 API_REQUESTS: dict[str, list[float]] = {}
 API_RATE_LIMIT = 60
@@ -228,6 +245,7 @@ user_client = TelegramClient(
 )
 processing_lock = asyncio.Lock()
 gemini_semaphore = asyncio.Semaphore(1)
+openai_semaphore = asyncio.Semaphore(1)
 card_render_semaphore = asyncio.Semaphore(1)
 gemini_rate_limit_lock = asyncio.Lock()
 last_gemini_request_at = 0.0
@@ -404,6 +422,8 @@ def init_db() -> None:
                 publish_attempts INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 generated_card INTEGER NOT NULL DEFAULT 0,
+                ai_provider TEXT NOT NULL DEFAULT '',
+                used_fallback INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -420,6 +440,8 @@ def init_db() -> None:
                 auto_publish INTEGER NOT NULL DEFAULT 0,
                 animated_cards INTEGER NOT NULL DEFAULT 1,
                 animated_theme INTEGER NOT NULL DEFAULT -1,
+                card_effect TEXT NOT NULL DEFAULT '',
+                card_font TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -497,6 +519,8 @@ def init_db() -> None:
             "publish_attempts": "INTEGER NOT NULL DEFAULT 0",
             "last_error": "TEXT",
             "generated_card": "INTEGER NOT NULL DEFAULT 0",
+            "ai_provider": "TEXT NOT NULL DEFAULT ''",
+            "used_fallback": "INTEGER NOT NULL DEFAULT 0",
         }.items():
             if name not in existing_columns:
                 db.execute(f"ALTER TABLE drafts ADD COLUMN {name} {definition}")
@@ -507,6 +531,8 @@ def init_db() -> None:
             "auto_publish": "INTEGER NOT NULL DEFAULT 0",
             "animated_cards": "INTEGER NOT NULL DEFAULT 1",
             "animated_theme": "INTEGER NOT NULL DEFAULT -1",
+            "card_effect": "TEXT NOT NULL DEFAULT ''",
+            "card_font": "TEXT NOT NULL DEFAULT ''",
         }.items():
             if name not in source_columns:
                 db.execute(f"ALTER TABLE sources ADD COLUMN {name} {definition}")
@@ -610,6 +636,36 @@ def migrate_schema(db: sqlite3.Connection) -> None:
             ("source_circuit_breaker_and_operation_metrics",),
         )
         db.execute("PRAGMA user_version = 3")
+        current = 3
+
+    if current < 4:
+        source_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(sources)").fetchall()
+        }
+        if "card_effect" not in source_columns:
+            db.execute(
+                "ALTER TABLE sources ADD COLUMN card_effect TEXT NOT NULL DEFAULT ''"
+            )
+        if "card_font" not in source_columns:
+            db.execute(
+                "ALTER TABLE sources ADD COLUMN card_font TEXT NOT NULL DEFAULT ''"
+            )
+        draft_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(drafts)").fetchall()
+        }
+        if "ai_provider" not in draft_columns:
+            db.execute(
+                "ALTER TABLE drafts ADD COLUMN ai_provider TEXT NOT NULL DEFAULT ''"
+            )
+        if "used_fallback" not in draft_columns:
+            db.execute(
+                "ALTER TABLE drafts ADD COLUMN used_fallback INTEGER NOT NULL DEFAULT 0"
+            )
+        db.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, migration_name) VALUES (4, ?)",
+            ("source_card_style_and_ai_metadata",),
+        )
+        db.execute("PRAGMA user_version = 4")
 
 
 def record_admin_action(
@@ -1020,9 +1076,174 @@ def frame_channel_post(text: str) -> str:
     )
 
 
+EMOJI_BASE_RANGE = (
+    r"\U0001F000-\U0001FAFF"
+    r"\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF"
+)
+EMOJI_REPEAT_RE = re.compile(
+    rf"((?:[{EMOJI_BASE_RANGE}]\ufe0f?))(?:[ \t]*\1){{2,}}"
+)
+DECORATIVE_REPEAT_RE = re.compile(r"([━─═▬▭•·])\1{2,}")
+DECORATIVE_LINE_RE = re.compile(r"^[\s━─═▬▭•·\-—–=*~]{3,}$")
+EFFECT_LABELS = {
+    "fire": "Огонь",
+    "neon": "Неон",
+    "ice": "Лёд",
+    "gold": "Золото",
+}
+EFFECT_ALIASES = {
+    "": None,
+    "auto": None,
+    "авто": None,
+    "random": None,
+    "случайно": None,
+    "fire": "fire",
+    "огонь": "fire",
+    "неон": "neon",
+    "neon": "neon",
+    "ice": "ice",
+    "лёд": "ice",
+    "лед": "ice",
+    "gold": "gold",
+    "золото": "gold",
+}
+CARD_CATEGORY_CHOICES = (
+    "МОД",
+    "КАРТА",
+    "ТЕКСТУРЫ",
+    "ШЕЙДЕРЫ",
+    "СБОРКА",
+    "АДДОН",
+    "ДАТАПАК",
+    "ПЛАГИН",
+    "СКИНЫ",
+    "СИД",
+    "ОБНОВЛЕНИЕ",
+    "НОВОСТЬ",
+    "БОТ",
+    "СЕРВЕР",
+    "GUI",
+    "ЗВУК",
+    "АНИМАЦИЯ",
+)
+CARD_CATEGORY_ALIASES = {
+    "мод": "МОД", "моды": "МОД", "mod": "МОД", "mods": "МОД",
+    "карта": "КАРТА", "карты": "КАРТА", "map": "КАРТА", "maps": "КАРТА",
+    "текстуры": "ТЕКСТУРЫ", "текстур": "ТЕКСТУРЫ", "textures": "ТЕКСТУРЫ",
+    "шейдер": "ШЕЙДЕРЫ", "шейдеры": "ШЕЙДЕРЫ", "shader": "ШЕЙДЕРЫ", "shaders": "ШЕЙДЕРЫ",
+    "сборка": "СБОРКА", "сборки": "СБОРКА", "modpack": "СБОРКА", "modpacks": "СБОРКА",
+    "аддон": "АДДОН", "аддоны": "АДДОН", "addon": "АДДОН", "addons": "АДДОН",
+    "датапак": "ДАТАПАК", "датапаки": "ДАТАПАК",
+    "datapack": "ДАТАПАК", "datapacks": "ДАТАПАК",
+    "плагин": "ПЛАГИН", "плагины": "ПЛАГИН", "plugin": "ПЛАГИН", "plugins": "ПЛАГИН",
+    "скин": "СКИНЫ", "скины": "СКИНЫ", "skin": "СКИНЫ", "skins": "СКИНЫ",
+    "сид": "СИД", "сиды": "СИД", "seed": "СИД", "seeds": "СИД",
+    "обновление": "ОБНОВЛЕНИЕ", "обновления": "ОБНОВЛЕНИЕ",
+    "update": "ОБНОВЛЕНИЕ", "updates": "ОБНОВЛЕНИЕ",
+    "новость": "НОВОСТЬ", "новости": "НОВОСТЬ", "news": "НОВОСТЬ",
+    "бот": "БОТ", "боты": "БОТ", "bot": "БОТ", "bots": "БОТ",
+    "сервер": "СЕРВЕР", "серверы": "СЕРВЕР", "server": "СЕРВЕР", "servers": "СЕРВЕР",
+    "gui": "GUI", "интерфейс": "GUI", "интерфейсы": "GUI",
+    "звук": "ЗВУК", "звуки": "ЗВУК", "sound": "ЗВУК", "sounds": "ЗВУК",
+    "анимация": "АНИМАЦИЯ", "анимации": "АНИМАЦИЯ",
+    "animation": "АНИМАЦИЯ", "animations": "АНИМАЦИЯ",
+}
+CARD_TEST_TITLES = {
+    "МОД": "Новый мод для Minecraft",
+    "КАРТА": "Большая карта приключений",
+    "ТЕКСТУРЫ": "Реалистичные текстуры 128x128",
+    "ШЕЙДЕРЫ": "Красивые шейдеры для слабых ПК",
+    "СБОРКА": "Сборка модов для выживания",
+    "АДДОН": "Новый аддон для Bedrock",
+    "ДАТАПАК": "Датапак с квестами и боссами",
+    "ПЛАГИН": "Плагин для сервера",
+    "СКИНЫ": "Неоновый скинпак",
+    "СИД": "Интересный сид для выживания",
+    "ОБНОВЛЕНИЕ": "Крупное обновление игры",
+    "НОВОСТЬ": "Новости сообщества",
+    "БОТ": "Telegram-бот для канала",
+    "СЕРВЕР": "Сервер для друзей",
+    "GUI": "Новый интерфейс",
+    "ЗВУК": "Звуковой пакет",
+    "АНИМАЦИЯ": "Анимации и эмоции",
+}
+
+
+def clean_source_text(text: str) -> str:
+    """Cleans repeated emoji spam and decorative separator lines in source posts."""
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = EMOJI_REPEAT_RE.sub(r"\1", text)
+    lines: list[str] = []
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if stripped and DECORATIVE_LINE_RE.fullmatch(stripped):
+            continue
+        line = DECORATIVE_REPEAT_RE.sub(r"\1", line)
+        if line.strip() and DECORATIVE_LINE_RE.fullmatch(line.strip()):
+            continue
+        lines.append(line)
+    cleaned = "\n".join(lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def normalize_effect(value: str | None) -> str | None:
+    """Maps UI labels, Russian aliases and raw keys to a render effect or None (auto)."""
+    key = (value or "").strip().lower()
+    if key in TEXT_EFFECTS:
+        return key
+    return EFFECT_ALIASES.get(key)
+
+
+def normalize_font(value: str | None) -> str | None:
+    """Maps a font name (case-insensitive) to a bundled font family or None (auto)."""
+    key = (value or "").strip().lower()
+    if not key or key in {"auto", "авто"}:
+        return None
+    return next((family for family in FONT_FAMILIES if family.lower() == key), None)
+
+
+def normalize_card_category(value: str | None) -> str | None:
+    """Maps a category name or alias to one of the badge labels or None (auto)."""
+    key = (value or "").strip().lower()
+    if not key or key in {"auto", "авто"}:
+        return None
+    return next(
+        (choice for choice in CARD_CATEGORY_CHOICES if choice.lower() == key),
+        CARD_CATEGORY_ALIASES.get(key),
+    )
+
+
+def source_card_style(source) -> tuple[str | None, str | None]:
+    """Returns pinned (effect, font_family) for a source row, or (None, None) for auto."""
+    if not source:
+        return None, None
+    try:
+        keys = set(source.keys())
+    except AttributeError:
+        keys = set(source) if isinstance(source, dict) else set()
+    effect = normalize_effect(source["card_effect"] if "card_effect" in keys else "")
+    font = normalize_font(source["card_font"] if "card_font" in keys else "")
+    return effect, font
+
+
+def source_card_style_kwargs(source) -> dict[str, str]:
+    """Возвращает только закреплённые параметры стиля, чтобы не переопределять авто-режим."""
+    effect, font = source_card_style(source)
+    kwargs: dict[str, str] = {}
+    if effect:
+        kwargs["effect"] = effect
+    if font:
+        kwargs["font_family"] = font
+    return kwargs
+
+
 def fallback_source_text(source_text: str) -> str:
     """Подготавливает безопасный исходный текст, когда Gemini недоступен."""
-    text = source_text.strip()
+    text = clean_source_text(source_text)
     album_match = re.fullmatch(
         r"(В исходном канале опубликован альбом из \d+ медиафайлов без подписи\.)"
         r"\s*Подготовь короткое описание публикации, не выдумывая характеристики\.?",
@@ -1075,32 +1296,66 @@ def style_fallback_post(source_text: str) -> str:
     return "\n".join(parts)
 
 
+def configured_ai_providers() -> list[str]:
+    available = set()
+    if GEMINI_API_KEY and gemini is not None:
+        available.add("gemini")
+    if OPENAI_API_KEY:
+        available.add("openai")
+    order = ("openai", "gemini") if AI_PROVIDER == "openai" else ("gemini", "openai")
+    return [name for name in order if name in available]
+
+
+def ai_provider_label() -> str:
+    names = {"gemini": f"Gemini ({GEMINI_MODEL})", "openai": f"OpenAI ({OPENAI_MODEL})"}
+    configured = configured_ai_providers()
+    if not configured:
+        return "не настроен; резервный текст включён"
+    return " → ".join(names[name] for name in configured)
+
+
 async def generate_post_text_result(
     source_text: str,
     source_prompt: str = "",
     source_link: str = "",
 ) -> tuple[str, bool]:
-    """Возвращает готовый пост и признак резервного режима без Gemini."""
-    generated = None
-    used_fallback = False
-    if GEMINI_API_KEY and gemini is not None:
+    """Возвращает готовый пост, признак резервного режима и запоминает AI-провайдера."""
+    source_text = clean_source_text(source_text)
+    adapters = {"gemini": adapt_text, "openai": adapt_text_openai}
+    providers: list[tuple[str, object]] = [
+        (name, adapters[name]) for name in configured_ai_providers()
+    ]
+    last_error: Exception | None = None
+    for name, adapter in providers:
         try:
-            generated = await adapt_text(source_text, source_prompt, source_link)
+            generated = await adapter(source_text, source_prompt, source_link)
+            if generated and str(generated).strip():
+                RUNTIME["last_ai_provider"] = name
+                return (
+                    format_generated_post(str(generated), source_text, source_link),
+                    False,
+                )
+            last_error = RuntimeError(f"{name} вернул пустой ответ")
         except Exception as exc:
-            used_fallback = True
+            last_error = exc
             logging.warning(
-                "Gemini недоступен; использую исходный текст без перефразирования: %s",
+                "%s недоступен; пробую следующий AI-провайдер: %s",
+                name,
                 str(exc)[:300],
             )
-    else:
-        used_fallback = True
-        logging.info("GEMINI_API_KEY не задан; используется резервный режим исходного текста")
-    if not generated:
-        used_fallback = True
-        generated = fallback_source_text(source_text)
-    if used_fallback:
-        generated = style_fallback_post(source_text)
-    return format_generated_post(generated, source_text, source_link), used_fallback
+    if not providers:
+        logging.info(
+            "AI-провайдеры не заданы (GEMINI_API_KEY/OPENAI_API_KEY); "
+            "используется резервный режим исходного текста"
+        )
+    elif last_error is not None:
+        logging.warning(
+            "Все AI-провайдеры недоступны; используется резервный текст: %s",
+            str(last_error)[:300],
+        )
+    RUNTIME["last_ai_provider"] = ""
+    generated = style_fallback_post(source_text)
+    return format_generated_post(generated, source_text, source_link), True
 
 
 async def generate_post_text(
@@ -1131,7 +1386,7 @@ def list_sources(include_disabled: bool = True):
 def export_source_settings() -> bytes:
     fields = (
         "channel", "title", "enabled", "keywords", "prompt", "auto_publish",
-        "animated_cards", "animated_theme",
+        "animated_cards", "animated_theme", "card_effect", "card_font",
     )
     sources = [{field: row[field] for field in fields} for row in list_sources()]
     return json.dumps(
@@ -1145,7 +1400,7 @@ def import_source_settings(payload: bytes) -> int:
     data = json.loads(payload.decode("utf-8"))
     allowed = {
         "channel", "title", "enabled", "keywords", "prompt", "auto_publish",
-        "animated_cards", "animated_theme",
+        "animated_cards", "animated_theme", "card_effect", "card_font",
     }
     if (
         not isinstance(data, dict)
@@ -1164,25 +1419,37 @@ def import_source_settings(payload: bytes) -> int:
             raise ValueError("файл содержит неизвестные поля")
         channel, title = str(source["channel"]).strip(), str(source["title"]).strip()
         theme = int(source.get("animated_theme", -1))
+        raw_effect = str(source.get("card_effect", "") or "").strip().lower()
+        card_effect = raw_effect if raw_effect in {"", *TEXT_EFFECTS} else None
+        raw_font = str(source.get("card_font", "") or "").strip()
+        card_font = normalize_font(raw_font) or ""
         if not channel or not title or len(channel) > 255 or len(title) > 255:
             raise ValueError("некорректный channel/title")
         if theme not in {-1, 0, 1, 2, 3, 4, 5}:
             raise ValueError("animated_theme должен быть от -1 до 5")
+        if card_effect is None:
+            raise ValueError("card_effect должен быть пустым или fire/neon/ice/gold")
+        if card_font.lower() in {"auto", "авто"}:
+            card_font = ""
+        elif raw_font and not card_font:
+            raise ValueError("card_font должен быть пустым или одним из встроенных шрифтов")
         prepared.append((
             channel, title, int(bool(source.get("enabled", True))),
             str(source.get("keywords", ""))[:4000], str(source.get("prompt", ""))[:8000],
             int(bool(source.get("auto_publish", False))),
             int(bool(source.get("animated_cards", True))), theme,
+            card_effect, card_font,
         ))
     with closing(db_connect()) as db:
         db.executemany(
             """INSERT INTO sources(channel, title, enabled, keywords, prompt, auto_publish,
-                       animated_cards, animated_theme)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                       animated_cards, animated_theme, card_effect, card_font)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(channel) DO UPDATE SET title=excluded.title,
                  enabled=excluded.enabled, keywords=excluded.keywords, prompt=excluded.prompt,
                  auto_publish=excluded.auto_publish, animated_cards=excluded.animated_cards,
-                 animated_theme=excluded.animated_theme""",
+                 animated_theme=excluded.animated_theme, card_effect=excluded.card_effect,
+                 card_font=excluded.card_font""",
             prepared,
         )
         db.commit()
@@ -1227,7 +1494,10 @@ def delete_source(source_id: int) -> None:
 
 
 def update_source_settings(source_id: int, **values) -> None:
-    allowed = {"keywords", "prompt", "auto_publish", "animated_cards", "animated_theme"}
+    allowed = {
+        "keywords", "prompt", "auto_publish", "animated_cards", "animated_theme",
+        "card_effect", "card_font",
+    }
     values = {key: value for key, value in values.items() if key in allowed}
     if not values:
         return
@@ -1255,20 +1525,46 @@ def save_draft(
     source_message_id: int | None = None,
     target_channel: str | None = None,
     generated_card: bool = False,
+    ai_provider: str = "",
+    used_fallback: bool = False,
 ) -> int:
     with closing(db_connect()) as db:
         cursor = db.execute(
             """INSERT INTO drafts(
                 text, media_type, media_id, original_text, source_id, source_message_id,
-                target_channel, generated_card
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                target_channel, generated_card, ai_provider, used_fallback
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 text, media_type, media_id, original_text, source_id, source_message_id,
-                target_channel, int(generated_card),
+                target_channel, int(generated_card), ai_provider, int(used_fallback),
             ),
         )
         db.commit()
         return int(cursor.lastrowid)
+
+
+def pending_generated_card_drafts():
+    with closing(db_connect()) as db:
+        return db.execute(
+            "SELECT * FROM drafts WHERE status = 'pending' AND generated_card = 1 "
+            "ORDER BY id"
+        ).fetchall()
+
+
+def ai_fallback_stats(days: int = 7) -> dict[str, int | float | None]:
+    """Returns how many tracked drafts were generated by AI vs fallback text."""
+    with closing(db_connect()) as db:
+        row = db.execute(
+            """SELECT COUNT(*) AS tracked,
+                      SUM(CASE WHEN used_fallback = 1 THEN 1 ELSE 0 END) AS fallback
+               FROM drafts
+               WHERE created_at >= datetime('now', ?) AND ai_provider != ''""",
+            (f"-{max(1, min(days, 90))} days",),
+        ).fetchone()
+    tracked = int(row["tracked"] or 0)
+    fallback = int(row["fallback"] or 0)
+    percent = round(fallback * 100 / tracked, 1) if tracked else None
+    return {"tracked": tracked, "fallback": fallback, "fallback_percent": percent}
 
 
 def get_draft(draft_id: int):
@@ -1705,7 +2001,7 @@ function paintDrafts(){if(!snapshot)return;let status=$('status-filter').value,s
 async function load(){try{let response=await fetch('/api/overview',{headers:token.value?{'X-Dashboard-Token':token.value}:{},cache:'no-store'});let data=await response.json();if(!response.ok)throw Error(data.error||'Ошибка запроса');error.textContent='';$('content').hidden=false;
 snapshot=data;let statuses=new Set((data.drafts||[]).map(d=>d.status));let sf=$('status-filter');let oldStatus=sf.value;sf.replaceChildren(new Option('Все',''));[...statuses].sort().forEach(s=>sf.add(new Option(s,s)));sf.value=oldStatus;
 let sourceSelect=$('source-filter'),oldSource=sourceSelect.value;sourceSelect.replaceChildren(new Option('Все источники',''));(data.sources||[]).forEach(s=>sourceSelect.add(new Option(s.title+' ('+s.id+')',String(s.id))));sourceSelect.value=oldSource;
-let cards=[...Object.entries(data.status||{}).map(([k,v])=>[k,v]),['GIF создано',data.animated_cards?.generated||0],['GIF опубликовано',data.animated_cards?.published||0],['Gemini, сек.',data.performance_seconds?.gemini??'—'],['GIF, сек.',data.performance_seconds?.gif??'—'],['Публикация, сек.',data.performance_seconds?.publish??'—'],['UserBot',data.userbot_connected?'подключён':'отключён'],['Работает, сек.',data.uptime_seconds],['Последнее событие',data.last_event_at||'—'],['Последняя публикация',data.last_published_at||'—']];
+let cards=[...Object.entries(data.status||{}).map(([k,v])=>[k,v]),['GIF создано',data.animated_cards?.generated||0],['GIF опубликовано',data.animated_cards?.published||0],['Gemini, сек.',data.performance_seconds?.gemini??'—'],['OpenAI, сек.',data.performance_seconds?.openai??'—'],['GIF, сек.',data.performance_seconds?.gif??'—'],['Публикация, сек.',data.performance_seconds?.publish??'—'],['UserBot',data.userbot_connected?'подключён':'отключён'],['Работает, сек.',data.uptime_seconds],['Последнее событие',data.last_event_at||'—'],['Последняя публикация',data.last_published_at||'—']];
 $('summary').replaceChildren(...cards.map(([name,value])=>{let card=document.createElement('article'),label=document.createElement('span'),strong=document.createElement('strong');label.textContent=name;strong.textContent=value;card.append(label,strong);return card}));
 $('sources').replaceChildren(table(data.sources||[],[['Название','title'],['Канал','channel'],['Включён','enabled'],['Автопубликация','auto_publish'],['GIF','animated_cards'],['Тема GIF','animated_theme']]));
 $('metrics').replaceChildren(table(data.operation_metrics||[],[['Операция','operation'],['Вызовов','count'],['Среднее, сек.','avg_seconds'],['Максимум, сек.','max_seconds'],['Ошибок','failures']]));
@@ -1755,9 +2051,12 @@ async def dashboard_overview(request: web.Request) -> web.Response:
         "operation_metrics": operation_metric_summary(7),
         "performance_seconds": {
             "gemini": RUNTIME.get("gemini_last_seconds"),
+            "openai": RUNTIME.get("openai_last_seconds"),
             "gif": RUNTIME.get("gif_last_seconds"),
             "publish": RUNTIME.get("publish_last_seconds"),
         },
+        "ai_providers": configured_ai_providers(),
+        "last_ai_provider": RUNTIME.get("last_ai_provider") or None,
         "sources": source_data,
         "drafts": draft_data,
         "test_mode": TEST_MODE,
@@ -1799,9 +2098,12 @@ async def healthz(request: web.Request) -> web.Response:
             "queue_oldest_minutes": queue["oldest_minutes"],
             "performance_seconds": {
                 "gemini": RUNTIME.get("gemini_last_seconds"),
+                "openai": RUNTIME.get("openai_last_seconds"),
                 "gif": RUNTIME.get("gif_last_seconds"),
                 "publish": RUNTIME.get("publish_last_seconds"),
             },
+            "ai_providers": configured_ai_providers(),
+            "last_ai_provider": RUNTIME.get("last_ai_provider") or None,
             "failed": counts.get("failed", 0),
             "disk_free_mb": disk_free,
             "low_disk": low_disk,
@@ -1901,6 +2203,119 @@ async def wait_for_gemini_slot() -> None:
         last_gemini_request_at = time.monotonic()
 
 
+def prepare_source_for_ai(source_text: str) -> str:
+    """Убирает попытки закрыть наш разделитель и ограничивает длину исходника."""
+    safe_text = re.sub(r"</?\s*source_post\s*>", "", source_text, flags=re.IGNORECASE)
+    return truncate_source_text(safe_text)
+
+
+def build_ai_system_instruction(source_prompt: str = "", source_link: str = "") -> str:
+    return (
+        SYSTEM_PROMPT
+        + (f"\n\nДополнительные правила источника:\n{source_prompt}" if source_prompt else "")
+        + (f"\n\nОбязательная ссылка на оригинал: {source_link}" if source_link else "")
+    )
+
+
+def clean_ai_text(text: str) -> str:
+    """Убирает обёртку в markdown-блок кода, которую иногда добавляют модели."""
+    cleaned = (text or "").strip()
+    fence = re.fullmatch(r"```(?:html|HTML)?\s*\n(.*?)\n```", cleaned, flags=re.DOTALL)
+    return fence.group(1).strip() if fence else cleaned
+
+
+def is_openai_retryable_status(status_code: int) -> bool:
+    return status_code in {408, 429, 500, 502, 503, 504}
+
+
+async def adapt_text_openai(
+    source_text: str,
+    source_prompt: str = "",
+    source_link: str = "",
+) -> str:
+    """OpenAI-совместимый резервный провайдер (OpenAI, OpenRouter, Groq, Ollama и др.)."""
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OpenAI-совместимый провайдер отключён: OPENAI_API_KEY не задан")
+    safe_text = prepare_source_for_ai(source_text)
+    payload = {
+        "model": OPENAI_MODEL,
+        "messages": [
+            {"role": "system", "content": build_ai_system_instruction(source_prompt, source_link)},
+            {"role": "user", "content": f"<source_post>\n{safe_text}\n</source_post>"},
+        ],
+        "temperature": OPENAI_TEMPERATURE,
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENAI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    url = f"{OPENAI_BASE_URL}/chat/completions"
+    started_at = time.perf_counter()
+    async with openai_semaphore, httpx.AsyncClient(timeout=OPENAI_TIMEOUT_SECONDS) as client:
+        for attempt in range(2):
+            try:
+                response = await client.post(url, headers=headers, json=payload)
+            except httpx.HTTPError:
+                if attempt == 1:
+                    await asyncio.to_thread(
+                        record_operation_metric,
+                        "openai",
+                        time.perf_counter() - started_at,
+                        False,
+                    )
+                    raise
+                await asyncio.sleep(2)
+                continue
+            if response.status_code >= 400:
+                if is_openai_retryable_status(response.status_code) and attempt == 0:
+                    retry_after = response.headers.get("Retry-After", "")
+                    try:
+                        delay = min(10.0, max(1.0, float(retry_after)))
+                    except ValueError:
+                        delay = 2.0
+                    await asyncio.sleep(delay)
+                    continue
+                await asyncio.to_thread(
+                    record_operation_metric,
+                    "openai",
+                    time.perf_counter() - started_at,
+                    False,
+                )
+                raise RuntimeError(
+                    f"OpenAI API вернул {response.status_code}: {response.text[:200]}"
+                )
+            try:
+                data = response.json()
+                content = data["choices"][0]["message"]["content"]
+                if isinstance(content, list):
+                    content = "".join(
+                        str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                        for part in content
+                    )
+                result = clean_ai_text(str(content or ""))
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                await asyncio.to_thread(
+                    record_operation_metric,
+                    "openai",
+                    time.perf_counter() - started_at,
+                    False,
+                )
+                raise RuntimeError("OpenAI API вернул неожиданный формат ответа") from exc
+            if not result:
+                await asyncio.to_thread(
+                    record_operation_metric,
+                    "openai",
+                    time.perf_counter() - started_at,
+                    False,
+                )
+                raise RuntimeError("OpenAI API вернул пустой ответ")
+            elapsed = time.perf_counter() - started_at
+            RUNTIME["openai_last_seconds"] = round(elapsed, 3)
+            await asyncio.to_thread(record_operation_metric, "openai", elapsed, True)
+            return result
+    raise RuntimeError("OpenAI API не ответил после повторов")
+
+
 async def adapt_text(
     source_text: str,
     source_prompt: str = "",
@@ -1908,14 +2323,8 @@ async def adapt_text(
 ) -> str:
     if not GEMINI_API_KEY or gemini is None:
         raise RuntimeError("Gemini отключён: GEMINI_API_KEY не задан")
-    # Исходник — недоверенные данные: убираем попытки закрыть наш разделитель.
-    safe_text = re.sub(r"</?\s*source_post\s*>", "", source_text, flags=re.IGNORECASE)
-    safe_text = truncate_source_text(safe_text)
-    system_instruction = (
-        SYSTEM_PROMPT
-        + (f"\n\nДополнительные правила источника:\n{source_prompt}" if source_prompt else "")
-        + (f"\n\nОбязательная ссылка на оригинал: {source_link}" if source_link else "")
-    )
+    safe_text = prepare_source_for_ai(source_text)
+    system_instruction = build_ai_system_instruction(source_prompt, source_link)
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         temperature=GEMINI_TEMPERATURE,
@@ -1952,7 +2361,7 @@ async def adapt_text(
                 )
                 await asyncio.sleep(delay)
     try:
-        result = (response.text or "").strip()
+        result = clean_ai_text(response.text or "")
     except Exception as exc:
         raise RuntimeError(
             "Gemini не вернул текст (возможно, сработал фильтр безопасности)"
@@ -2039,6 +2448,11 @@ def source_settings_keyboard(source_id: int) -> InlineKeyboardMarkup:
     theme = int(source["animated_theme"]) if source else -1
     theme_names = ("Золото", "Неон", "Крипто", "Огонь", "Космос", "Розовый")
     theme_label = "Авто" if theme < 0 else theme_names[theme % len(theme_names)]
+    card_effect = source["card_effect"] if source else ""
+    effect_key = normalize_effect(card_effect)
+    effect_label = EFFECT_LABELS[effect_key] if effect_key else "Авто"
+    card_font = source["card_font"] if source else ""
+    font_label = normalize_font(card_font) or "Авто"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔎 Ключевые слова", callback_data=f"source:settings_keywords:{source_id}")],
         [InlineKeyboardButton(text="🧠 Дополнительный промпт", callback_data=f"source:settings_prompt:{source_id}")],
@@ -2053,6 +2467,14 @@ def source_settings_keyboard(source_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(
             text=f"🎨 Тема GIF: {theme_label}",
             callback_data=f"source:settings_theme:{source_id}",
+        )],
+        [InlineKeyboardButton(
+            text=f"🎭 Эффект GIF: {effect_label}",
+            callback_data=f"source:settings_effect:{source_id}",
+        )],
+        [InlineKeyboardButton(
+            text=f"🔤 Шрифт GIF: {font_label}",
+            callback_data=f"source:settings_font:{source_id}",
         )],
         [InlineKeyboardButton(text="⬅️ Назад к источникам", callback_data="source:back:0")],
     ])
@@ -2285,6 +2707,9 @@ async def upload_animated_title_card(
     variation: int,
     theme: int | None = None,
     category: str | None = None,
+    effect: str | None = None,
+    font_family: str | None = None,
+    caption: str | None = None,
 ) -> tuple[str, str, int]:
     """Uploads a generated looping title GIF and returns its Telegram file ID."""
     started_at = time.perf_counter()
@@ -2302,15 +2727,55 @@ async def upload_animated_title_card(
                 ANIMATED_CARD_FRAMES,
                 ANIMATED_CARD_FRAME_MS,
                 category=category,
+                effect=effect,
+                font_family=font_family,
             )
+        send_kwargs = {}
+        if caption:
+            send_kwargs["caption"] = caption
+            send_kwargs["parse_mode"] = ParseMode.HTML
         result = await _telegram_send(
-            "send_animation", ADMIN_USER_ID, FSInputFile(gif_path, filename="0x00-title.gif")
+            "send_animation",
+            ADMIN_USER_ID,
+            FSInputFile(gif_path, filename="0x00-title.gif"),
+            **send_kwargs,
         )
         RUNTIME["gif_last_seconds"] = round(time.perf_counter() - started_at, 3)
         await asyncio.to_thread(
             record_operation_metric, "gif", time.perf_counter() - started_at, True
         )
         return "animation", result.animation.file_id, result.message_id
+
+
+async def refresh_pending_gif_cards() -> dict[str, int]:
+    """Пересоздаёт GIF-карточки у ожидающих черновиков с учётом стиля источника."""
+    drafts = pending_generated_card_drafts()
+    updated = 0
+    failed = 0
+    for draft in drafts:
+        temporary_message_id = None
+        try:
+            source = get_source(draft["source_id"]) if draft["source_id"] else None
+            card_title = title_from_post(draft["text"])
+            card_category = detect_category(
+                card_title,
+                f"{draft['text']}\n{draft['original_text'] or ''}",
+            )
+            media_type, media_id, temporary_message_id = await upload_animated_title_card(
+                card_title,
+                time.time_ns() + int(draft["id"]),
+                int(source["animated_theme"]) if source else None,
+                category=card_category,
+                **source_card_style_kwargs(source),
+            )
+            update_draft_media(draft["id"], media_type or "animation", media_id)
+            updated += 1
+        except Exception:
+            failed += 1
+            logging.exception("Не удалось обновить GIF-карточку черновика #%s", draft["id"])
+        finally:
+            await delete_temp_message(temporary_message_id)
+    return {"updated": updated, "failed": failed}
 
 
 HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>")
@@ -2738,6 +3203,8 @@ async def help_command(message: Message) -> None:
         "/setprompt ID текст — правила источника\n"
         "/autopublish ID on|off — автопубликация\n"
         "/animated ID on|off — GIF-заставки источника\n"
+        "/cardtest [категория] [эффект] [шрифт] — тест GIF-карточки\n"
+        "/refreshgifs — пересоздать GIF у ожидающих черновиков\n"
         "/edit ID текст — изменить черновик\n"
         "/retry ID — повторить обработку\n"
         "/schedule ID YYYY-MM-DD HH:MM — запланировать\n"
@@ -2788,7 +3255,7 @@ async def status_command(message: Message) -> None:
         f"(по расписанию: {counts.get('scheduled', 0)})",
         f"🚀 Публикуется сейчас: {counts.get('publishing', 0)}",
         f"⚠️ С ошибкой публикации: {counts.get('failed', 0)}",
-        f"🧠 Gemini: {html.escape(GEMINI_MODEL) if GEMINI_API_KEY else 'выключен; резервный текст включён'}",
+        f"🧠 AI-провайдеры: {html.escape(ai_provider_label())}",
         f"🧪 TEST_MODE: {'вкл' if TEST_MODE else 'выкл'}",
         "<b>Догон источников:</b>",
         *[
@@ -2804,6 +3271,13 @@ async def status_command(message: Message) -> None:
     ]
     if diagnostics["rss_mb"] is not None:
         lines.append(f"🧠 Память процесса (RSS): {diagnostics['rss_mb']} МБ")
+    fallback_stats = ai_fallback_stats()
+    if fallback_stats["tracked"]:
+        percent = fallback_stats["fallback_percent"]
+        lines.append(
+            f"🧩 Резервный текст (7 дн.): {fallback_stats['fallback']} "
+            f"из {fallback_stats['tracked']} ({percent}%)"
+        )
     await message.answer("\n".join(lines))
 
 
@@ -2936,6 +3410,89 @@ async def animated_command(message: Message) -> None:
         f"GIF-заставки для «{html.escape(source['title'])}»: "
         f"{'включены' if enabled else 'выключены'}."
     )
+
+
+def cardtest_usage_text() -> str:
+    return (
+        "Использование: <code>/cardtest [категория] [эффект] [шрифт]</code>\n"
+        f"Категории: {', '.join(CARD_CATEGORY_CHOICES)} или <code>авто</code>\n"
+        f"Эффекты: {', '.join(EFFECT_LABELS[key] for key in TEXT_EFFECTS)} или <code>авто</code>\n"
+        f"Шрифты: {', '.join(FONT_FAMILIES)} или <code>авто</code>\n"
+        "Например: <code>/cardtest БОТ огонь Oswald</code>"
+    )
+
+
+@dp.message(Command("cardtest"))
+async def cardtest_command(message: Message) -> None:
+    if not is_admin(message):
+        return
+    raw_args = (message.text or "").split()[1:]
+    category_arg = raw_args[0] if len(raw_args) >= 1 else None
+    effect_arg = raw_args[1] if len(raw_args) >= 2 else None
+    font_arg = " ".join(raw_args[2:]) if len(raw_args) >= 3 else None
+    category = None
+    if category_arg and category_arg.lower() not in {"auto", "авто"}:
+        category = normalize_card_category(category_arg)
+        if not category:
+            await message.answer(
+                f"Неизвестная категория «{html.escape(category_arg)}».\n\n{cardtest_usage_text()}"
+            )
+            return
+    effect = None
+    if effect_arg:
+        if effect_arg.lower() not in EFFECT_ALIASES:
+            await message.answer(
+                f"Неизвестный эффект «{html.escape(effect_arg)}».\n\n{cardtest_usage_text()}"
+            )
+            return
+        effect = normalize_effect(effect_arg)
+    font = None
+    if font_arg:
+        font = normalize_font(font_arg)
+        if font is None and font_arg.lower() not in {"auto", "авто"}:
+            await message.answer(
+                f"Неизвестный шрифт «{html.escape(font_arg)}».\n\n{cardtest_usage_text()}"
+            )
+            return
+    title = CARD_TEST_TITLES.get(category or "МОД", "Новый мод для Minecraft")
+    resolved_category = category or detect_category(title)
+    effect_label = EFFECT_LABELS[effect] if effect else "Авто (случайный)"
+    font_label = font or "Авто"
+    caption = (
+        "<b>🎨 Тест GIF-карточки</b>\n"
+        f"Категория: <b>{html.escape(resolved_category)}</b>\n"
+        f"Эффект: <b>{html.escape(effect_label)}</b>\n"
+        f"Шрифт: <b>{html.escape(font_label)}</b>"
+    )
+    try:
+        await upload_animated_title_card(
+            title,
+            time.time_ns(),
+            None,
+            category=resolved_category,
+            effect=effect,
+            font_family=font,
+            caption=caption,
+        )
+    except Exception:
+        logging.exception("Не удалось создать тестовую GIF-карточку")
+        await message.answer("❌ Не удалось создать тестовую GIF-карточку.")
+
+
+@dp.message(Command("refreshgifs"))
+async def refresh_gifs_command(message: Message) -> None:
+    if not is_admin(message):
+        return
+    drafts = pending_generated_card_drafts()
+    if not drafts:
+        await message.answer("Ожидающих черновиков с GIF-карточками нет.")
+        return
+    await message.answer(f"♻️ Пересоздаю GIF-карточки для {len(drafts)} черновиков…")
+    result = await refresh_pending_gif_cards()
+    text = f"♻️ Готово: обновлено {result['updated']}"
+    if result["failed"]:
+        text += f", ошибок {result['failed']}"
+    await message.answer(text + ".")
 
 
 @dp.message(SourceSettingsState.waiting_keywords)
@@ -3440,7 +3997,7 @@ def check_source_filters(source, source_text: str, message=None) -> str | None:
 
 
 async def process_source_message(message, source=None, force: bool = False) -> bool:
-    source_text = message.raw_text or ""
+    source_text = clean_source_text(message.raw_text or "")
     has_media = any(
         getattr(message, attribute, None)
         for attribute in ("photo", "video", "voice", "audio", "gif", "document")
@@ -3546,6 +4103,11 @@ async def process_source_message(message, source=None, force: bool = False) -> b
             adapted, used_fallback = await generate_post_text_result(
                 source_text, source["prompt"], source_link
             )
+            ai_provider = (
+                "fallback"
+                if used_fallback
+                else (str(RUNTIME.get("last_ai_provider") or "") or "ai")
+            )
             media_type, media_id, temporary_message_id = await upload_source_media(message)
             if temporary_message_id:
                 temporary_ids.append(temporary_message_id)
@@ -3564,6 +4126,7 @@ async def process_source_message(message, source=None, force: bool = False) -> b
                         source["id"] * 1_000_003 + message.id,
                         int(source["animated_theme"]),
                         category=card_category,
+                        **source_card_style_kwargs(source),
                     )
                     generated_card = True
                     if temporary_message_id:
@@ -3586,6 +4149,8 @@ async def process_source_message(message, source=None, force: bool = False) -> b
                 source_id=source["id"],
                 source_message_id=message.id,
                 generated_card=generated_card,
+                ai_provider=ai_provider,
+                used_fallback=used_fallback,
             )
             if source_can_auto_publish(source, used_fallback):
                 # Дайте следующему сообщению с файлом время прикрепиться к pending-черновику.
@@ -3603,7 +4168,7 @@ async def process_source_message(message, source=None, force: bool = False) -> b
             else:
                 if source["auto_publish"] and used_fallback:
                     await notify_admin(
-                        f"⚠️ Gemini недоступен: пост #{draft_id} отправлен на ручную модерацию."
+                        f"⚠️ AI-провайдеры недоступны: пост #{draft_id} отправлен на ручную модерацию."
                     )
                 await send_preview(draft_id, adapted, media_type, media_id)
         await asyncio.to_thread(clear_source_failures, source["id"])
@@ -3670,7 +4235,7 @@ async def process_source_album(messages, source, force: bool = False) -> bool:
         return False
     first = messages[0]
     caption_parts = [item.raw_text for item in messages if item.raw_text]
-    source_text = "\n\n".join(dict.fromkeys(caption_parts))
+    source_text = clean_source_text("\n\n".join(dict.fromkeys(caption_parts)))
     has_real_caption = bool(source_text)
     if not source_text:
         source_text = (
@@ -3696,6 +4261,11 @@ async def process_source_album(messages, source, force: bool = False) -> bool:
             source_link = source_permalink(source, first.id)
             adapted, used_fallback = await generate_post_text_result(
                 source_text, source["prompt"], source_link
+            )
+            ai_provider = (
+                "fallback"
+                if used_fallback
+                else (str(RUNTIME.get("last_ai_provider") or "") or "ai")
             )
             media = []
             for item in messages:
@@ -3724,6 +4294,8 @@ async def process_source_album(messages, source, force: bool = False) -> bool:
                 original_text=source_text,
                 source_id=source["id"],
                 source_message_id=first.id,
+                ai_provider=ai_provider,
+                used_fallback=used_fallback,
             )
             if source_can_auto_publish(source, used_fallback):
                 if claim_draft_for_publish(draft_id):
@@ -3737,7 +4309,7 @@ async def process_source_album(messages, source, force: bool = False) -> bool:
             else:
                 if source["auto_publish"] and used_fallback:
                     await notify_admin(
-                        f"⚠️ Gemini недоступен: альбом #{draft_id} отправлен на ручную модерацию."
+                        f"⚠️ AI-провайдеры недоступны: альбом #{draft_id} отправлен на ручную модерацию."
                     )
                 await send_preview(draft_id, adapted, "album", json.dumps(media))
         await asyncio.to_thread(clear_source_failures, source["id"])
@@ -3901,6 +4473,27 @@ async def source_action(callback: CallbackQuery, state: FSMContext) -> None:
         )
         await callback.answer("Тема GIF обновлена")
         return
+    if action == "settings_effect":
+        choices: list[str | None] = [None, *TEXT_EFFECTS]
+        current = normalize_effect(source["card_effect"])
+        next_effect = choices[(choices.index(current) + 1) % len(choices)]
+        update_source_settings(source["id"], card_effect=next_effect or "")
+        await callback.message.edit_reply_markup(
+            reply_markup=source_settings_keyboard(source["id"])
+        )
+        label = EFFECT_LABELS[next_effect] if next_effect else "Авто"
+        await callback.answer(f"Эффект GIF: {label}")
+        return
+    if action == "settings_font":
+        font_choices: list[str | None] = [None, *FONT_FAMILIES]
+        current = normalize_font(source["card_font"])
+        next_font = font_choices[(font_choices.index(current) + 1) % len(font_choices)]
+        update_source_settings(source["id"], card_font=next_font or "")
+        await callback.message.edit_reply_markup(
+            reply_markup=source_settings_keyboard(source["id"])
+        )
+        await callback.answer(f"Шрифт GIF: {next_font or 'Авто'}")
+        return
     if action == "last5":
         await callback.message.edit_reply_markup(reply_markup=source_count_keyboard(source["id"]))
         await callback.answer("Выберите количество постов")
@@ -3998,6 +4591,7 @@ async def animated_card_action(callback: CallbackQuery) -> None:
             time.time_ns(),
             int(source["animated_theme"]) if source else None,
             category=card_category,
+            **source_card_style_kwargs(source),
         )
         caption = getattr(callback.message, "caption", None)
         await callback.message.edit_media(
@@ -4160,7 +4754,7 @@ async def initialize_source_scan_cursor(source) -> int:
 def catchup_filter_text(messages: list, is_album: bool) -> str:
     captions = [item.raw_text for item in messages if item.raw_text]
     if captions:
-        return "\n\n".join(dict.fromkeys(captions))
+        return clean_source_text("\n\n".join(dict.fromkeys(captions)))
     first = messages[0]
     if is_album:
         return (
@@ -4396,6 +4990,8 @@ async def main() -> None:
             BotCommand(command="setprompt", description="Правила источника"),
             BotCommand(command="autopublish", description="Автопубликация источника"),
             BotCommand(command="animated", description="GIF-заставки источника"),
+            BotCommand(command="cardtest", description="Тест GIF-карточки"),
+            BotCommand(command="refreshgifs", description="Пересоздать GIF ожидающих черновиков"),
             BotCommand(command="edit", description="Изменить черновик"),
             BotCommand(command="retry", description="Повторить обработку"),
             BotCommand(command="schedule", description="Запланировать публикацию"),
