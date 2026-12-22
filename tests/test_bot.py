@@ -1412,6 +1412,27 @@ def test_animated_card_uses_bundled_cyrillic_font():
     assert font.getlength("КРАСИВЫЙ ЗАГОЛОВОК") > 0
 
 
+def test_animated_card_uses_multiple_bundled_font_families():
+    assert len(animated_cards.FONT_FAMILIES) >= 6
+    for family in animated_cards.FONT_FAMILIES:
+        font = animated_cards._font(28, bold=True, family=family)
+        assert font.getname()[0] == family
+        assert font.getlength("КРАСИВЫЙ ЗАГОЛОВОК") > 0
+
+
+def test_animated_card_cleans_emoji_and_moves_letters(tmp_path):
+    assert animated_cards._clean_title("🧩 Crystal Tools ✨") == "Crystal Tools"
+    path = animated_cards.render_animated_card(
+        "🧩 Анимированная надпись ✨", tmp_path / "letters.gif", 3, 1, 480, 270, 8, 90
+    )
+    with Image.open(path) as image:
+        image.seek(0)
+        first = image.convert("RGB").tobytes()
+        image.seek(2)
+        second = image.convert("RGB").tobytes()
+    assert first != second
+
+
 def test_card_title_preserves_case_and_wraps_long_text():
     draw = animated_cards.ImageDraw.Draw(Image.new("RGB", (640, 360)))
     title, font = animated_cards._fit_title(
